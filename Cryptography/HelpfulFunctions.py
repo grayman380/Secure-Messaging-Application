@@ -5,27 +5,24 @@ Outline:
 This file holds a number of functions that
 are useful throughout the messaging protocol'''
 
-# Python Imports
-import json
 
-
-def extractBytesFromData(data: bytes, no_of_bytes: int) -> tuple[bytes, bytes]:
+def extract_bytes_from_data(data: bytes, no_of_bytes: int) -> tuple[bytes, bytes]:
     '''Returns the first no_of_bytes bytes from the data object and slice the data.
     Returns (extract, sliced bytes)'''
     return data[:no_of_bytes], data[no_of_bytes:]
 
 
-def intToBytes(x: int, order: str = 'big') -> bytes:
+def int_to_bytes(x: int, order: str = 'big') -> bytes:
     '''Converts any size integer to bytes'''
     return x.to_bytes((x.bit_length() + 7) // 8, order)
 
 
-def intFromBytes(xbytes: bytes, order: str ='big') -> int:
+def bytes_to_int(xbytes: bytes, order: str = 'big') -> int:
     '''Converts bytes to integer'''
     return int.from_bytes(xbytes, order)
 
 
-def printBytes(to_print, row_size=16):
+def print_bytes(to_print, row_size=16):
     '''Prints bytes in 16-long rows'''
     for rdx, i in enumerate(range(0, len(to_print), row_size)):
         row = [byte for byte in to_print[i:i+row_size]]
@@ -37,34 +34,10 @@ def printBytes(to_print, row_size=16):
     print()
 
 
-def xorTwoBytes(bytes1: bytes, bytes2: bytes, byteorder='big') -> bytes:
-    '''Xors two bytes. Really don't know why you can't do this natively
-    within the byte type.'''
-    int1: int = int.from_bytes(bytes1, byteorder)
-    int2: int = int.from_bytes(bytes2, byteorder)
-    return (int1 ^ int2).to_bytes(len(bytes1), byteorder)
-
-def splitBytesIntoBlocks(data: bytes, block_size: int = 16) -> list[bytes]:
-    '''Splits the data into block_size byte blocks.'''
-    return [data[i:i+block_size] for i in range(0, len(data), block_size)]
-
-
-def loadCurveParameters(curve_name: str) -> list[int]:
-    '''Loads a curve from the json file'''
-    with open('Cryptography/curves.json', 'r') as json_file:
-        curves: dict = json.load(json_file)
-
-    # Manipulate Data
-    if curve_name not in curves:
-        raise Exception('Curve Name Not Found')
-    requested_curve_dict = curves[curve_name].items() # type = Dict Items
-    requested_curve: list[int] = [value for _, value in requested_curve_dict]
-
-    return requested_curve
- 
 def legendre(a, p):
     return pow(a, (p - 1) // 2, p)
- 
+
+
 def modsqrt(n: int, p: int):
     '''Thanks to https://rosettacode.org/wiki/Tonelli-Shanks_algorithm#Python'''
     assert legendre(n, p) == 1, "not a square (mod p)"
@@ -101,8 +74,6 @@ def modsqrt(n: int, p: int):
     return r
 
 
-
-
 if __name__ == '__main__':
-    from os import system; system('clear')
-    
+    import os
+    os.system('clear')

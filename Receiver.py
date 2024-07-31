@@ -12,7 +12,7 @@ import tkinter as tk
 import pickle
 
 # Local Imports
-from Cryptography.AES import aesDecrypt
+from Cryptography.AES import aes_decrypt
 
 # Global Variables
 RECV_BUFFER_SIZE: int = 1024
@@ -32,10 +32,10 @@ class Receiver(Thread):
 
         self.running: bool = True
 
-    def receiveData(self) -> tuple[str, bytes]:
+    def receive_data(self) -> tuple[str, bytes]:
         '''Uses the pickle module to deserialise the bytes
         sent by the server. The format is (sender, message)'''
-        data_size: int = int.from_bytes(self.sock.recv(4), 'big') # get the size of the data
+        data_size: int = int.from_bytes(self.sock.recv(4), 'big')  # get the size of the data
         if data_size == 0:
             return ('', b'')
 
@@ -45,15 +45,14 @@ class Receiver(Thread):
 
         data: bytes = bytes(data_array)
 
-        if self.shared_key: # encrypt if the shared key has been established (after initECDHE_ECDSA)
-            data = aesDecrypt(data, self.shared_key)
+        if self.shared_key:  # encrypt if the shared key has been established (after initECDHE_ECDSA)
+            data = aes_decrypt(data, self.shared_key)
         return pickle.loads(data)
 
-
-    def handleReceivedData(self, message: bytes, sender: str) -> bool:
-        '''Handles the data received. Return false, f no data was received 
+    def handle_recieved_data(self, message: bytes, sender: str) -> bool:
+        '''Handles the data received. Return false, f no data was received
         (lost connection with the server), else true.'''
-        if message == b'': # lost connection with server
+        if message == b'':  # lost connection with server
             return False
 
         if sender in self.msg_queue:
@@ -69,15 +68,16 @@ class Receiver(Thread):
         message: bytes
 
         while self.running:
-            sender, message = self.receiveData()
+            sender, message = self.receive_data()
 
-            if not self.handleReceivedData(message, sender):
+            if not self.handle_recieved_data(message, sender):
                 print('Oh No. We have lost connection to the server!')
                 print('Quitting...')
-                
+
                 for connection in self.client_connections:
                     connection.send_kill_command = False
                     connection.killed_by_server = True
-                    connection.killInstance()
-                self.root.destroy() # kills the window
+                    connection.kill_instance()
+                self.root.destroy()  # kills the window
+
                 return
