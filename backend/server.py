@@ -6,33 +6,38 @@ This file holds all of the logic for running the
 server of the application.'''
 
 # Python Imports
-from threading import Thread
-from hashlib import pbkdf2_hmac
-from secrets import token_bytes, compare_digest, choice
-from argparse import ArgumentParser
-from string import ascii_lowercase, digits
 import socket
 import sqlite3
-import pickle
+from argparse import ArgumentParser
+from hashlib import pbkdf2_hmac
 from json import dump, load
 from os import path
+from secrets import choice, compare_digest, token_bytes
+from string import ascii_lowercase, digits
+from subprocess import PIPE, Popen
+from threading import Thread
 
 # Local Imports
-from Cryptography.AES import aes_encrypt, aes_decrypt
-from Cryptography.EllipticCurves import EllipticCurve, EllipticCurveKeys
-
+from crypto.aes import aes_decrypt, aes_encrypt
+from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
+from protocol import Protocol, ProtocolError
 
 # Global Variables
 CHARACTER_SET: set[str] = set(ascii_lowercase + digits)
 SERVER_UID: str = '0'*16
-RECV_BUFFER_SIZE: int = 1024
+RECV_BUFFER_SIZE: int = 64 * 1024
+MAX_FRAME_SIZE: int = 1024 * 1024 * 101  # the client caps sends at 100 MB, plus some headroom
+
+# Which commands a client may send at each stage of its session
+PRE_LOGIN_COMMANDS: set[str] = {'RegisterUID', 'RegisterPassword', 'LoginUID', 'LoginPassword'}
+LOGGED_IN_COMMANDS: set[str] = {'QueryUID', 'SharePrekeyBundle', 'EstablishConnection'}
 
 
 def refresh_server_keys():
     '''Generates new elliptic curve keys for each curve size and saves them'''
     print('Generating New Server Keys... ', end='', flush=True)
-    key_dict: dict[str, dict[str, int]] = EllipticCurve.generateKeysForAllCurves()
-    with open('ServerKeys.json', 'w') as file:
+    key_dict: dict[str, dict[str, int]] = EllipticCurve.generate_keys_for_all_curves()
+    with open('./backend/ServerKeys.json', 'w') as file:
         dump(key_dict, file)
     print('Done')
 
@@ -61,7 +66,7 @@ class ServerSocket(Thread):
         client_ephemeral_public: tuple[int, int] = data_dict['client_ephemeral_public']
 
         # Build ec object and load keys from file
-        with open('ServerKeys.json', 'r') as file:
+        with open('./backend/ServerKeys.json', 'r') as file:
             key_from_file = load(file)[curve_name]
         self.ec: EllipticCurve = EllipticCurve(curve_name)
         self.keys: EllipticCurveKeys = EllipticCurveKeys(key_from_file['CompressedPublic'],
@@ -72,11 +77,10 @@ class ServerSocket(Thread):
         document: bytes = token_bytes(16) + bytes.fromhex('5341564557494e53544f4e534d495448')
         signature: bytes = self.ec.sign(document, self.keys.private)
 
-        # Accumulate and pickle the server's public key, ephemeral public key, the document and signature, then send
-        pickled_data: bytes = pickle.dumps({'public_IKs': self.keys.public,
-                                            'public_EKs': ephemeral_keys.public,
-                                            'document': document, 'signature': signature})
-        self.send_data(pickled_data)
+        # Send the server's public key, ephemeral public key, the document and signature
+        self.send_data(Protocol.encode('ServerHello', public_IKs=self.keys.public,
+                                       public_EKs=ephemeral_keys.public,
+                                       document=document, signature=signature))
 
         # Generate the shared key by multiplying the client's point by your random integer
         dh_output: bytes = self.ec.encode_point(self.ec.multiply(ephemeral_keys.private, client_ephemeral_public))
@@ -138,8 +142,8 @@ class ServerSocket(Thread):
         self.signature: bytes = data_dict['signature']
         self.OPKs: list[tuple[int, int]] = data_dict['OPKs']
 
-        assert self.ec.verify(self.signature, self.encoded_SPK,
-               self.ec.decompress_point(self.comp_public_IK)), 'Prekey Bundle Signature Invalid'
+        if not self.ec.verify(self.signature, self.encoded_SPK, self.ec.decompress_point(self.comp_public_IK)):
+            raise ProtocolError('Prekey Bundle Signature Invalid')
 
     def establish_connection_command(self, data_dict: dict) -> None:
         '''Handles the EstablishConnection command from the client.
@@ -150,14 +154,19 @@ class ServerSocket(Thread):
         requested: str = data_dict['peer_uid']
         print(f'{self.uid} is trying to connect to {requested}')
 
-        bob: ServerSocket = self.server.online[requested]
+        bob: ServerSocket | None = self.server.online.get(requested)
+        if bob is None or not hasattr(bob, 'encoded_SPK'):
+            print(f'{requested} is offline or has not shared a prekey bundle')
+            return
+        if bob.ec.name != self.ec.name:
+            print(f'{self.uid} and {requested} are using different curves')
+            return
 
-        # Accumulate and pickle prekey bundle, then send
-        pickled_data: bytes = pickle.dumps({
-            'IPK': bob.comp_public_IK, 'SPK': bob.encoded_SPK,
-            'signature': bob.signature, 'OPK': bob.OPKs.pop()
-        })
-        self.send_data(b'X3DH' + pickled_data)
+        # Send bob's prekey bundle. The one-time prekey is optional in X3DH, so it is left out once they run out
+        bundle: dict = {'peer_uid': requested, 'IPK': bob.comp_public_IK, 'SPK': bob.encoded_SPK, 'signature': bob.signature}
+        if bob.OPKs:
+            bundle['OPK'] = bob.OPKs.pop()
+        self.send_data(Protocol.encode('PrekeyBundle', **bundle))
 
     def handle_server_data(self, data: bytes) -> None:
         '''Handles all of the logic for server tasks'''
@@ -166,7 +175,15 @@ class ServerSocket(Thread):
         to_print: bytes = data[:30] + b'...' if len(data) > 30 else data
         print(f'{printed_sender} -> _____SERVER_____: {to_print}')
 
-        data_dict: dict = pickle.loads(data)
+        # Only accept the commands that make sense at this stage of the session
+        if not self.shared_key:
+            expected: set[str] = {'InitDiffieHellman'}
+        elif self.is_logged_in():
+            expected = LOGGED_IN_COMMANDS
+        else:
+            expected = PRE_LOGIN_COMMANDS
+
+        data_dict: dict = Protocol.decode(data, getattr(self, 'ec', None), expected)
         match data_dict['cmd']:
             case 'InitDiffieHellman':  # client is establishing a shared key
                 self.initial_ecdhe_ecdsa(data_dict)
@@ -193,7 +210,7 @@ class ServerSocket(Thread):
                 self.establish_connection_command(data_dict)
 
             case _:
-                raise Exception(f"Invalid Command Given: {data_dict['cmd']}")
+                raise ProtocolError(f"Invalid Command Given: {data_dict['cmd']}")
 
     #####################################################################################
     # SENDING DATA METHODS
@@ -202,19 +219,27 @@ class ServerSocket(Thread):
         The default is 16 zeroes, indicating the server is sending the message'''
         printed_sender: str = '_____SERVER_____' if sender == SERVER_UID else sender
         printed_receiver: str = self.uid if self.uid else self.sockname
-        to_print: bytes = data[:40] + b'...' if len(data) > 40 else data
+        to_print: bytes = data[:32] + b'...' if len(data) > 32 else data
         print(f'{printed_sender} -> {printed_receiver}: {to_print}')
 
-        pickled_data: bytes = pickle.dumps((sender, data))
-        encrypted_data: bytes = aes_encrypt(pickled_data, self.shared_key) if self.shared_key else pickled_data
+        envelope: bytes = Protocol.pack_envelope(sender, data)
+        encrypted_data: bytes = aes_encrypt(envelope, self.shared_key) if self.shared_key else envelope
 
         data_length: bytes = len(encrypted_data).to_bytes(4, 'big')
         self.sock.sendall(data_length + encrypted_data)
 
     #####################################################################################
     # RECEIVING DATA METHODS
+    def is_logged_in(self) -> bool:
+        '''Whether this socket has completed login or registration. self.uid alone isn't enough:
+        it is set by LoginUID before the password has been checked.'''
+        return bool(self.uid) and self.server.online.get(self.uid) is self
+
     def handle_peer_to_peer_data(self, message: bytes, recipient: str) -> None:
         '''Handles all of the logic for relaying a message to another client.'''
+        if not self.is_logged_in():
+            raise ProtocolError('Must be logged in to message other users')
+
         if recipient in self.server.online:
             self.server.online[recipient].send_data(message, self.uid)  # pass it on
         else:
@@ -234,21 +259,41 @@ class ServerSocket(Thread):
 
         return True
 
+    def receive_exactly(self, size: int) -> bytes:
+        '''Reads exactly size bytes from the socket. Returns fewer only if the connection closed.'''
+        data_array: bytearray = bytearray()
+        while len(data_array) < size:
+            chunk: bytes = self.sock.recv(min(RECV_BUFFER_SIZE, size - len(data_array)))
+            if not chunk:  # connection closed
+                break
+            data_array += chunk
+        return bytes(data_array)
+
     def receive_data(self) -> tuple[str, bytes]:
-        '''Receives some data from the socket (user)'''
-        data_size: int = int.from_bytes(self.sock.recv(4), 'big')  # get the size of the data
-        if data_size == 0:
+        '''Receives one message from the socket (user). Returns ('', b'') if the connection closed.'''
+        size_bytes: bytes = self.receive_exactly(4)  # get the size of the data
+        if len(size_bytes) < 4:
             return ('', b'')
 
-        data_array: bytearray = bytearray()
-        while len(data_array) < data_size:
-            data_array += self.sock.recv(RECV_BUFFER_SIZE)
+        data_size: int = int.from_bytes(size_bytes, 'big')
+        if data_size == 0 or data_size > MAX_FRAME_SIZE:
+            raise ProtocolError(f'Invalid message size: {data_size}')
 
-        data: bytes = bytes(data_array)
+        data: bytes = self.receive_exactly(data_size)
+        if len(data) < data_size:
+            return ('', b'')
 
-        if self.shared_key:  # encrypt if the shared key has been established (after initECDHE_ECDSA)
+        if self.shared_key:  # decrypt if the shared key has been established (after initECDHE_ECDSA)
             data = aes_decrypt(data, self.shared_key)
-        return pickle.loads(data)
+        return Protocol.unpack_envelope(data)
+
+    def disconnect(self) -> None:
+        '''Closes the socket and removes this client from the server's records.'''
+        self.running = False
+        self.sock.close()
+        if self.is_logged_in():
+            del self.server.online[self.uid]
+        self.server.remove_connection(self)
 
     def run(self):
         recipient: str
@@ -257,15 +302,14 @@ class ServerSocket(Thread):
         while self.running:
             try:
                 recipient, message = self.receive_data()
-            except OSError:  # kill thread
-                if self.uid in self.server.online:  # if the uid has been created and added already
-                    del self.server.online[self.uid]
-                return
-
-            if not self.process_received_data(recipient, message):
-                print(f'\n{self.sockname} has closed the connection')
-                self.sock.close()
-                self.server.remove_connection(self)
+                if not self.process_received_data(recipient, message):
+                    print(f'\n{self.sockname} has closed the connection')
+                    self.disconnect()
+            except OSError:  # socket closed
+                self.disconnect()
+            except Exception as error:  # noqa: BLE001 - any bad message (incl. AES failures, a bare Exception) drops this client
+                print(f'\nDropping {self.uid or self.sockname}: {type(error).__name__}: {error}')
+                self.disconnect()
 
 
 class Server(Thread):
@@ -286,9 +330,9 @@ class Server(Thread):
 
     def setup_database(self) -> None:
         '''Sets up the database using sqlite3'''
-        database_exists: bool = path.exists('database.db')
+        database_exists: bool = path.exists('./backend/database.db')
 
-        self.conn = sqlite3.connect('database.db', check_same_thread=False)
+        self.conn = sqlite3.connect('./backend/database.db', check_same_thread=False)
         self.cursor = self.conn.cursor()
 
         if not database_exists:
@@ -363,7 +407,8 @@ class Server(Thread):
         return uid
 
     def remove_connection(self, connection: ServerSocket) -> None:
-        self.connections.remove(connection)
+        if connection in self.connections:
+            self.connections.remove(connection)
 
     def run(self):
         self.sock: socket.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -376,14 +421,15 @@ class Server(Thread):
         while self.running:
             # Accepting new connection
             sc, sockname = self.sock.accept()
-            print(f'\nAccepting new connection from {sc.getpeername()} to {sc.getsockname()}')
+            print(f'\nAccepting new connection from {sockname}')
 
+            # Add to the active connections before starting, so a client that is dropped
+            # straight away (e.g. for a malformed first message) can be removed again.
+            # Use sockname rather than sc.getpeername(), which fails once the socket is closed.
             server_socket: ServerSocket = ServerSocket(sc, sockname, self)  # Create a new thread
-            server_socket.start()  # Start new thread
-
-            # Add thread to active connection
             self.connections.append(server_socket)
-            print(f'Ready to receive message from {sc.getpeername()}')
+            server_socket.start()  # Start new thread
+            print(f'Ready to receive message from {sockname}')
 
 
 def exit(server: Server):
@@ -416,7 +462,6 @@ if __name__ == '__main__':
 
     # Deal with host
     if args.host == 'NoneGiven':
-        from subprocess import Popen, PIPE
         # Bash command for getting this computer's IP address
         sp: Popen = Popen("ifconfig | grep 'inet ' | grep -v 127.0.0.1 | awk '{ print $2 }'", shell=True, stdout=PIPE)
         if sp.stdout is not None:
@@ -425,7 +470,7 @@ if __name__ == '__main__':
             args.host = 'localhost'  # default in case command goes wrong
 
     # Deal with refreshkeys
-    if args.refreshkeys or not path.exists('ServerKeys.json'):
+    if args.refreshkeys or not path.exists('./backend/ServerKeys.json'):
         refresh_server_keys()
 
     # Create and start server thread

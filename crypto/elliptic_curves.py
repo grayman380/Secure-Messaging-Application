@@ -1,14 +1,14 @@
-
 # Python Imports
-import secrets
 import hashlib
-from typing import Callable
-from math import ceil
 import json
+import os
+import secrets
+from math import ceil
+
+from crypto.aes import aes_decrypt, aes_encrypt
 
 # Local Imports
-from Cryptography.HelpfulFunctions import bytes_to_int, int_to_bytes, modsqrt
-from Cryptography.AES import aes_encrypt, aes_decrypt
+from crypto.helpful_functions import bytes_to_int, int_to_bytes, modsqrt
 
 # Global Variables
 INF_POINT = (-1, -1)
@@ -67,7 +67,7 @@ class EllipticCurve:
 
         # Misc
         self.kdf_name: str = 'sha3_256'
-        self.hash: Callable = hashlib.sha256
+        self.hash = hashlib.sha256
         self.byte_point_length = ceil(self.get_key_length() / 8)
         self.cpwps: int = self.byte_point_length + 1  # comp_point_with_prefix_size
         self.signature_size: int = self.byte_point_length * 2
@@ -80,7 +80,7 @@ class EllipticCurve:
 
         # Name Check
         if not isinstance(name, str):
-            raise ValueError('Invalid Curve. Name isn\'t a string.')
+            raise TypeError('Invalid Curve. Name isn\'t a string.')
 
         # Equation Parameters, Generator Point, and Order & Cofactor Check
         if not all(isinstance(param, int) for param in parameters):
@@ -246,7 +246,7 @@ class EllipticCurve:
         # Step 4: Encrypt the message c = E(k, m)
         # Step 5: Compute the tag of encrypted message (done inside encrypt function)
         # output = d || c
-        d_and_c: bytes = aes_encrypt(data, k, use_multiprocessing=False)
+        d_and_c: bytes = aes_encrypt(data, k)
 
         # Step 6: Return big_r || d || c
         return (big_r[0].to_bytes(self.byte_point_length, 'big') + big_r[1].to_bytes(self.byte_point_length, 'big') +
@@ -270,7 +270,7 @@ class EllipticCurve:
 
         # Step 3: Use the MAC to check the tag, procced if d = tag (done inside decrypt)
         # Step 4: Use symmetric decryption scheme to decrypt the message m = E^-1(k, c)
-        return aes_decrypt(c, k, use_multiprocessing=False)
+        return aes_decrypt(c, k)
 
     def compress_point(self, point: tuple[int, int]) -> int:
         '''Compresses a point on the elliptic curve'''
@@ -344,7 +344,7 @@ class EllipticCurve:
     @staticmethod
     def load_curve_parameters(curve_name: str) -> list[int]:
         '''Loads a curve from the json file'''
-        with open('Cryptography/curves.json', 'r') as json_file:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'curves.json')) as json_file:
             curves: dict = json.load(json_file)
 
         # Manipulate Data
@@ -384,7 +384,7 @@ def testing(curve_name: str, print_outcomes: bool = False):
     if print_outcomes:
         print(f'Compression Outcome: {compression_outcome}')
 
-    doc: bytes = 'Ben Ross'.encode()
+    doc: bytes = b'Ben Ross'
     signature: bytes = ec.sign(doc, bob_keys.private)
     sig_outcome: bool = ec.verify(signature, doc, bob_keys.public)
     if print_outcomes:

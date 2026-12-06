@@ -134,3 +134,5 @@ dmypy.json
 database.db
 ServerKeys.json
 IdentityKeys/
+# Files received from other users while running the app
+ReceivedFiles/

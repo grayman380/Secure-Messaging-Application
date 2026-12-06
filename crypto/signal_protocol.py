@@ -11,14 +11,9 @@ the event a key gets comprimised.'''
 from hashlib import pbkdf2_hmac
 
 # Local Imports
-try:
-    from AES import aes_encrypt, aes_decrypt
-    from EllipticCurves import EllipticCurve, EllipticCurveKeys
-    from HelpfulFunctions import int_to_bytes, bytes_to_int
-except ModuleNotFoundError:
-    from Cryptography.AES import aes_encrypt, aes_decrypt
-    from Cryptography.EllipticCurves import EllipticCurve, EllipticCurveKeys
-    from Cryptography.HelpfulFunctions import int_to_bytes, bytes_to_int
+from crypto.aes import aes_decrypt, aes_encrypt
+from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
+from crypto.helpful_functions import bytes_to_int, int_to_bytes
 
 # Global Variables
 MAX_SKIP: int = 20
@@ -120,7 +115,7 @@ class DoubleRatchet:
         header: Header = Header(self.dh_key_pair.compressed_public_key_as_bytes(),
                                 self.num_msgs_prev_chain, self.sending_msg_num)
         self.sending_msg_num += 1
-        return header.pack_into_bytes() + aes_encrypt(plaintext, msg_key, use_multiprocessing=False)
+        return header.pack_into_bytes() + aes_encrypt(plaintext, msg_key)
 
     def try_skipped_message_keys(self, header: Header, ciphertext: bytes):
         '''Tests to see if this is a skipped message that's been previously recorded.'''
@@ -130,7 +125,7 @@ class DoubleRatchet:
         # This is a skipped message
         msg_key: bytes = self.skipped_messages[(header.dh_public_key, header.msg_num)]
         del self.skipped_messages[(header.dh_public_key, header.msg_num)]
-        return aes_decrypt(ciphertext, msg_key, use_multiprocessing=False)
+        return aes_decrypt(ciphertext, msg_key)
 
     def skip_message_keys(self, limit: int):
         if self.receiving_msg_num + MAX_SKIP < limit:
@@ -158,6 +153,19 @@ class DoubleRatchet:
         self.root_key, self.send_chain_key = self.update_root_ratchet(self.dh_key_pair, self.dh_public_key)
 
     def ratchet_decrypt(self, ciphertext: bytes) -> bytes:
+        '''Decrypts a message from the peer. If it can't be decrypted (it was tampered with, or
+        was encrypted for a different session) this raises, and the ratchet is left exactly as it
+        was: otherwise a bad message could move the ratchet on and break every message after it.'''
+        saved_state: dict = dict(vars(self))
+        saved_state['skipped_messages'] = dict(self.skipped_messages)  # the only state changed in place
+        try:
+            return self._ratchet_decrypt(ciphertext)
+        except Exception:
+            vars(self).clear()
+            vars(self).update(saved_state)
+            raise
+
+    def _ratchet_decrypt(self, ciphertext: bytes) -> bytes:
         ''' The function does the following:
             - If the message corresponds to a skipped message key this function decrypts the
               message, deletes the message key, and returns.

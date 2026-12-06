@@ -6,22 +6,26 @@ This pure-python application allows for two people to communicate securely using
 ### General Outline
 In order to talk to someone, both clients must request to chat with each other so it is impossible to spam a unique ID without them also requesting to chat.
 
-### Server.py
-In order for a connection to be made, a computer or server needs to be running the Server.py file. This program facilitates the connections and provides a facade of security, seperating the users and keeping anonymity. The server holds a database of logins, as well as it's public and private keys.
+### backend/server.py
+In order for a connection to be made, a computer or server needs to be running the server. This program facilitates the connections and provides a facade of security, seperating the users and keeping anonymity. The server holds a database of logins, as well as it's public and private keys.
 
-The Server.py file is run by  
-`python3 Server.py [-h] [-host HOST] [-port PORT] [-refreshkeys]`  
+The server is run from the project folder by  
+`python3 -m backend.server [-h] [-host HOST] [-port PORT] [-refreshkeys]`  
 The default host is the localhost ip address and the default port is 6174. You can also refresh the server's keys, but the default is to not to refresh. 
 
 The client-server relationship is also defined in a way that allows many different networks to exist at once. Creating and deleting networks is as simple as moving the server host and port.
 
-## Client.py
-The Client.py file is what is run by the user, using  
-`Client.py [-h] [-p PORT] [-c CURVE] host`  
+## client.py
+The client is what is run by the user, from the project folder, using  
+`python3 client.py [-h] [-p PORT] [-c CURVE] host`  
 It requires giving the host of the server that you wish to connect to. The default port is 6174. The default elliptic curve is P-521.
 
+## Tests
+The tests are in the `tests` folder. Run them all from the project folder with  
+`python3 -m unittest`
+
 ## Security
-This application uses a hybrid encryption scheme, meaning both symmetric and asymmetric cryptography is utilised. The entire encryption is end-to-end (E2E), meaning the server can't see what users are saying. The only information the server has is when a unique ID is registered or logs in from an IP address and the unique ID of the users they want to talk to.
+This application uses a hybrid encryption scheme, meaning both symmetric and asymmetric cryptography are utilised. The entire encryption is end-to-end (E2E), meaning the server can't see what users are saying. The only information the server has is when a unique ID is registered or logs in from an IP address and the unique ID of the users they want to talk to.
 
 ### TLS1.3
 In order to establish a secure connection with the server, a TLS1.3-like system is used. Specifially, the application uses ECDHE_ECDSA. This means the client generates a shared secret key with the server using Elliptic-Curve Diffie-Hellam Ephemeral, which in TLS1.3 is the only accepted method of generating a shared public key between a client and server. The exchange is authenticated by the Elliptic Curve Digital Signatue algorithm that ensures you are communicating with the legititmate server.

@@ -1,0 +1,183 @@
+'''Tests for protocol.py. Run from the project root: python3 -m unittest tests.test_protocol'''
+
+# Python Imports
+import json
+import os
+import pickle
+import unittest
+from base64 import b64encode
+from secrets import token_bytes
+
+from crypto.elliptic_curves import EllipticCurve
+
+# Local Imports
+from protocol import Protocol, ProtocolError
+
+
+class Exploit:
+    '''A pickle payload that would run a shell command when unpickled.'''
+    def __reduce__(self):
+        return (os.system, ('echo PWNED',))
+
+
+class TestProtocol(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ec = EllipticCurve('P-256')
+        cls.keys = cls.ec.generate_key_pair()
+        cls.other = cls.ec.generate_key_pair()
+        cls.signature = cls.ec.sign(b'document', cls.keys.private)
+        cls.public_iks = {}
+        for name in Protocol.SUPPORTED_CURVES:
+            ec = EllipticCurve(name)
+            cls.public_iks[name] = ec.encode_point(ec.generate_key_pair().public)
+
+    def round_trip(self, cmd: str, ec=None, **fields) -> dict:
+        decoded = Protocol.decode(Protocol.encode(cmd, **fields), ec)
+        self.assertEqual(decoded, {'cmd': cmd, **fields})
+        return decoded
+
+    def raw(self, message: dict) -> bytes:
+        return json.dumps(message).encode()
+
+    #####################################################################################
+    # ROUND TRIPS: every message type survives encode -> decode unchanged
+    def test_round_trip_every_message(self):
+        ec, keys, sig = self.ec, self.keys, self.signature
+        self.round_trip('InitDiffieHellman', curve_name='P-256', client_ephemeral_public=keys.public)
+        self.round_trip('ServerHello', ec, public_IKs=keys.public, public_EKs=self.other.public,
+                        document=token_bytes(32), signature=sig)
+        self.round_trip('RegisterUID')
+        self.round_trip('RegisterPassword', salt=token_bytes(16), hashed_password=token_bytes(64),
+                        public_IKs=self.public_iks)
+        self.round_trip('LoginUID', uid='abcdefgh12345678')
+        self.round_trip('LoginPassword', password='correct horse battery staple ✓')
+        self.round_trip('QueryUID', uid='abcdefgh12345678')
+        self.round_trip('SharePrekeyBundle', ec, encoded_SPK=ec.encode_point(keys.public), signature=sig,
+                        OPKs=[ec.generate_key_pair().public for _ in range(5)])
+        self.round_trip('EstablishConnection', peer_uid='abcdefgh12345678')
+        self.round_trip('PrekeyBundle', ec, peer_uid='abcdefgh12345678', IPK=ec.encode_point(keys.public),
+                        SPK=ec.encode_point(self.other.public), signature=sig, OPK=keys.public)
+        self.round_trip('PrekeyBundle', ec, peer_uid='abcdefgh12345678', IPK=ec.encode_point(keys.public),  # OPK is optional
+                        SPK=ec.encode_point(self.other.public), signature=sig)
+        self.round_trip('X3DHInit', ec, IPKa=keys.public, EPKa=self.other.public,
+                        ciphertext=token_bytes(100), OPKb=keys.public)
+
+    def test_every_supported_curve(self):
+        for name in Protocol.SUPPORTED_CURVES:
+            with self.subTest(curve=name):
+                ec = EllipticCurve(name)
+                self.round_trip('InitDiffieHellman', curve_name=name,
+                                client_ephemeral_public=ec.generate_key_pair().public)
+
+    def test_envelope_round_trip(self):
+        for uid in ('abcdefgh12345678', Protocol.SERVER_UID):
+            for payload in (b'', b'hello', token_bytes(10_000)):
+                self.assertEqual(Protocol.unpack_envelope(Protocol.pack_envelope(uid, payload)), (uid, payload))
+
+    #####################################################################################
+    # ATTACKS AND MALFORMED INPUT
+    def test_pickle_payload_rejected_without_running(self):
+        for payload in (pickle.dumps(Exploit()), pickle.dumps({'cmd': 'RegisterUID'})):
+            with self.assertRaises(ProtocolError):
+                Protocol.decode(payload)
+
+    def test_invalid_curve_point_rejected(self):
+        x, y = self.keys.public
+        for bad in ([format(x, 'x'), format(y + 1, 'x')],                 # off the curve
+                    [format(x + self.ec.point, 'x'), format(y, 'x')],     # coordinate >= p
+                    [format(x, 'x')],                                     # wrong length
+                    ['-1', '-1'], ['0x1f', '2'], ['ABC', 'def'], [1, 2]):  # bad hex / not strings
+            with self.subTest(point=bad), self.assertRaises(ProtocolError):
+                Protocol.decode(self.raw({'cmd': 'InitDiffieHellman', 'curve_name': 'P-256',
+                                          'client_ephemeral_public': bad}))
+
+    def test_invalid_compressed_point_rejected(self):
+        good = self.ec.encode_point(self.keys.public)
+        # find an x with no square root, so the "point" doesn't exist on the curve
+        not_on_curve = next(b'\x02' + x.to_bytes(32, 'big') for x in range(2, 100)
+                            if pow(x**3 + self.ec.a*x + self.ec.b, (self.ec.point - 1) // 2, self.ec.point) != 1)
+        for bad in (good[:-1], b'\x04' + good[1:], not_on_curve):
+            with self.subTest(point=bad), self.assertRaises(ProtocolError):
+                Protocol.decode(self.raw({'cmd': 'PrekeyBundle', 'peer_uid': 'abcdefgh12345678', 'IPK': b64encode(bad).decode(),
+                                          'SPK': b64encode(good).decode(),
+                                          'signature': b64encode(self.signature).decode()}), self.ec)
+
+    def test_schema_violations_rejected(self):
+        uid = 'abcdefgh12345678'
+        cases = {
+            'not an object': [1, 2, 3],
+            'no cmd': {'uid': uid},
+            'unknown cmd': {'cmd': 'DeleteEverything'},
+            'missing field': {'cmd': 'QueryUID'},
+            'extra field': {'cmd': 'QueryUID', 'uid': uid, 'admin': True},
+            'wrong type': {'cmd': 'LoginPassword', 'password': 12345},
+            'uid too short': {'cmd': 'QueryUID', 'uid': 'abc'},
+            'uid bad chars': {'cmd': 'QueryUID', 'uid': 'ABCDEFGH12345678'},
+            'server uid as peer': {'cmd': 'EstablishConnection', 'peer_uid': Protocol.SERVER_UID},
+            'unsupported curve': {'cmd': 'InitDiffieHellman', 'curve_name': 'Curve25519',
+                                  'client_ephemeral_public': ['1', '2']},
+            'bad base64': {'cmd': 'RegisterPassword', 'salt': 'not base64!!', 'hashed_password': '',
+                           'public_IKs': {}},
+            'password too long': {'cmd': 'LoginPassword', 'password': 'a' * 2000},
+        }
+        for description, message in cases.items():
+            with self.subTest(description), self.assertRaises(ProtocolError):
+                Protocol.decode(self.raw(message), self.ec)
+
+    def test_wrong_lengths_rejected(self):
+        with self.assertRaises(ProtocolError):  # salt must be 16 bytes
+            Protocol.decode(Protocol.encode('RegisterPassword', salt=token_bytes(15),
+                                            hashed_password=token_bytes(64), public_IKs=self.public_iks))
+        with self.assertRaises(ProtocolError):  # public_IKs must cover every curve
+            Protocol.decode(Protocol.encode('RegisterPassword', salt=token_bytes(16),
+                                            hashed_password=token_bytes(64),
+                                            public_IKs={'P-256': self.public_iks['P-256']}))
+        with self.assertRaises(ProtocolError):  # signature size depends on the curve
+            Protocol.decode(Protocol.encode('ServerHello', public_IKs=self.keys.public,
+                                            public_EKs=self.keys.public, document=token_bytes(32),
+                                            signature=self.signature[:-1]), self.ec)
+        with self.assertRaises(ProtocolError):  # too many one-time prekeys
+            Protocol.decode(Protocol.encode('SharePrekeyBundle', encoded_SPK=self.ec.encode_point(self.keys.public),
+                                            signature=self.signature,
+                                            OPKs=[self.keys.public] * (Protocol.MAX_OPKS + 1)), self.ec)
+
+    def test_malformed_json_rejected(self):
+        for data in (b'', b'{', b'\xff\xfe', b'{"cmd": NaN}', b'[' * 100_000,
+                     b'{"cmd": "QueryUID", "uid": "abcdefgh12345678", "uid": "abcdefgh12345678"}',
+                     b' ' * (Protocol.MAX_MESSAGE_SIZE + 1)):
+            with self.subTest(data=data[:20]), self.assertRaises(ProtocolError):
+                Protocol.decode(data)
+
+    def test_expected_command_enforced(self):
+        data = Protocol.encode('QueryUID', uid='abcdefgh12345678')
+        self.assertEqual(Protocol.decode(data, expected={'QueryUID', 'LoginUID'})['cmd'], 'QueryUID')
+        with self.assertRaises(ProtocolError):
+            Protocol.decode(data, expected='ServerHello')
+
+    def test_points_need_a_curve(self):
+        data = Protocol.encode('X3DHInit', IPKa=self.keys.public, EPKa=self.keys.public, ciphertext=b'x')
+        with self.assertRaises(ProtocolError):
+            Protocol.decode(data)  # no ec given and the message doesn't name one
+
+    def test_encode_rejects_bad_input(self):
+        with self.assertRaises(ProtocolError):
+            Protocol.encode('NoSuchCommand')
+        with self.assertRaises(ProtocolError):
+            Protocol.encode('QueryUID')  # missing uid
+        with self.assertRaises(ProtocolError):
+            Protocol.encode('LoginPassword', password=b'bytes not str')
+        with self.assertRaises(ProtocolError):
+            Protocol.encode('X3DHInit', IPKa=(1, 2, 3), EPKa=self.keys.public, ciphertext=b'')
+
+    def test_envelope_rejects_bad_input(self):
+        for data in (b'', b'short', b'ABCDEFGH12345678payload', b'\xff' * 16 + b'payload'):
+            with self.subTest(data=data), self.assertRaises(ProtocolError):
+                Protocol.unpack_envelope(data)
+        with self.assertRaises(ProtocolError):
+            Protocol.pack_envelope('not a uid', b'payload')
+
+
+if __name__ == '__main__':
+    unittest.main()

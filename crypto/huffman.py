@@ -78,8 +78,9 @@ STANDARD_TREE: dict[int, str] = {
     149: '00101111000011111100011100111'
 }
 INVERSE_STANDARD_TREE: dict[str, int] = {value: key for key, value in STANDARD_TREE.items()}
-INT_TO_BIN: dict[int, str] = {i: format(0, '08b') for i in range(256)}
+INT_TO_BIN: dict[int, str] = {i: format(i, '08b') for i in range(256)}
 BIN_TO_INT: dict[str, int] = {value: key for key, value in INT_TO_BIN.items()}
+LOOKUP_BITS: int = 16  # codes up to this long are decoded with one table lookup
 
 
 class Node():
@@ -101,6 +102,21 @@ class Node():
 
 #####################################################################################
 # SHARED FUNCTIONS
+def bits_to_bytes(bits: str) -> bytes:
+    '''Turns a string of 0s and 1s (a multiple of 8 long) into bytes.'''
+    return int(bits, 2).to_bytes(len(bits) // 8, 'big') if bits else b''
+
+
+def bytes_to_bits(data: bytes) -> str:
+    '''Turns bytes into a string of 0s and 1s, 8 per byte.'''
+    return format(int.from_bytes(data, 'big'), f'0{len(data) * 8}b') if data else ''
+
+
+def padding_for(bit_count: int) -> int:
+    '''How many 0s to add to bit_count bits to make a whole number of bytes (0 to 7).'''
+    return -bit_count % 8
+
+
 def find_huffman_codes(root: Node | None) -> tuple[dict[int, str], str]:
     '''Finds the huffman codes for each character'''
     dict_tree: dict[int, str] = {}
@@ -129,6 +145,12 @@ def create_huffman_tree(data: bytes) -> Node:
     frequency_list.sort(key=lambda x: x.character if x.character is not None else 0, reverse=True)  # alphabetically
     frequency_list.sort(key=lambda x: x.frequency, reverse=True)  # sort by frequency
 
+    # With only one distinct byte, its code would be empty, so pair it with an unused byte to give it a 1 bit code
+    if len(frequency_list) == 1:
+        only: Node = frequency_list[0]
+        assert only.character is not None
+        frequency_list.append(Node(0, (only.character + 1) % 256))
+
     # Main loop for building the tree
     while len(frequency_list) > 1:  # while there are still two trees to combine
         node1: Node = frequency_list[-2]
@@ -155,136 +177,134 @@ def compress_with_custom_tree(data: bytes) -> bytes:
     tree, str_tree = find_huffman_codes(root)
 
     # Use the tree dict to replace the bytes with the proper encoding and join
-    compressed_data_list: list[str] = [tree[byte] for byte in data]
-    compressed_data: str = ''.join(compressed_data_list)
+    compressed_data: str = ''.join(map(tree.__getitem__, data))
 
-    # Calculate binary tree representation and add to the message
-    tree_size: str = format(len(str_tree), 'b').zfill(16)
-    # custom tree flag + tree_size + tree + comp_data
-    padding_size: int = 8 - ((1 + 16 + len(str_tree) + len(compressed_data)) % 8)
-    padding_size_bin: str = INT_TO_BIN[padding_size]
-    padding: str = '0' * padding_size
+    # custom tree flag + tree size + tree + compressed data, padded to a whole number of bytes
+    tree_size: str = format(len(str_tree), '016b')
+    body: str = '1' + tree_size + str_tree + compressed_data
+    padding_size: int = padding_for(len(body))
 
     # Combine the padding length, custom tree flag, tree size and tree, compressed data, and padding
-    full_binary: str = padding_size_bin + '1' + tree_size + str_tree + compressed_data + padding
-    length: int = len(full_binary)
-
-    # Chop up the resulting string into 8 bit strings, convert to bytes, then return
-    full_bin_list: list[str] = [full_binary[i:i+8] for i in range(0, length, 8)]
-    return bytes(BIN_TO_INT[byte] for byte in full_bin_list)
+    return bits_to_bytes(INT_TO_BIN[padding_size] + body + '0' * padding_size)
 
 
 def compress_with_standard_tree(data: bytes) -> bytes:
     '''Takes some data as bytes, compresses and returns it using huffman encoding
     from a standard tree.'''
-    # Use the TREE dict to replace the bytes with the proper encoding and join
-    compressed_data_list: list[str] = [STANDARD_TREE[byte] for byte in data]
-    compressed_data: str = ''.join(compressed_data_list)
+    compressed_data: str = ''.join(map(STANDARD_TREE.__getitem__, data))
 
-    # Calculate the eof variables
-    padding_size: int = 8 - (1 + len(compressed_data) % 8)  # include custom tree flag
-    padding_size_bin: str = INT_TO_BIN[padding_size]
-    padding: str = '0' * padding_size
-
-    # Combine the padding length, compressed data, and padding
-    full_binary: str = padding_size_bin + '0' + compressed_data + padding
-    length: int = len(full_binary)
-
-    # Chop up the resulting string into 8 bit strings, convert to bytes, then return
-    full_bin_list: list[str] = [full_binary[i:i+8] for i in range(0, length, 8)]
-    return bytes(BIN_TO_INT[byte] for byte in full_bin_list)
+    # standard tree flag + compressed data, padded to a whole number of bytes
+    body: str = '0' + compressed_data
+    padding_size: int = padding_for(len(body))
+    return bits_to_bytes(INT_TO_BIN[padding_size] + body + '0' * padding_size)
 
 
 def compress(data: bytes, build_own_tree: bool = False) -> bytes:
     '''Compresses some data using huffman encoding. Includes flag for whether or not
     to use a custom huffman tree based on the freuqencies of this data, or to use a
     standard huffman tree.'''
+    if not data:
+        return b''
     if build_own_tree:
         return compress_with_custom_tree(data)
-    else:
-        return compress_with_standard_tree(data)
+    return compress_with_standard_tree(data)
 
 
 #####################################################################################
 # DECOMPRESSOR FUNCTIONS
-def rebuild_huffman_tree(full_binary: str) -> tuple[Node, str]:
-    '''Seperates the padding and tree from the binary data and rebuilds the huffman
-    tree from the encoded version.'''
-    # Seperate the eof and tree from the text
-    padding_size: int = int(full_binary[:8], 2)   # extract the first byte
-    tree_size: int = int(full_binary[9:25], 2)    # skip custom tree flag, extract next two bytes
-    str_tree: str = full_binary[25:25+tree_size]  # extract the str repped tree
-    compressed_data: str = full_binary[25+tree_size:-padding_size]  # extract the rest of the data
-
-    # Rebuild huffman tree from it's string representation
+def rebuild_huffman_tree(str_tree: str) -> Node:
+    '''Rebuilds a huffman tree from its string representation (see find_huffman_codes).'''
     root: Node = Node(0)
     stack: list[Node] = [root]
     idx: int = 0
 
     while idx < len(str_tree):
-        bit = str_tree[idx]
-
+        if not stack:
+            raise ValueError('The huffman tree is malformed.')
         current_node: Node = stack.pop()
-        while current_node.right is not None:  # if the node has a right child, we are done with it
-            current_node = stack.pop()
 
-        # print(current_node)
-        if bit == '0':  # not a character
-            current_node.left = Node(0)  # create left child
-            current_node.right = Node(0)  # create right child
-            stack.append(current_node)        # push the current node and it's children onto the stack
-            stack.append(current_node.right)  #
-            stack.append(current_node.left)   #
-
+        if str_tree[idx] == '0':  # not a character: give it two children, to be filled in left first
+            current_node.left = Node(0)
+            current_node.right = Node(0)
+            stack.append(current_node.right)
+            stack.append(current_node.left)
         else:  # a character
-            character = str_tree[idx+1:idx+9]  # get character byte
-            current_node.character = BIN_TO_INT[character]  # set the character
+            character: str = str_tree[idx+1:idx+9]
+            if len(character) != 8:
+                raise ValueError('The huffman tree is malformed.')
+            current_node.character = BIN_TO_INT[character]
             idx += 8
         idx += 1
 
-    return root, compressed_data
+    if stack:
+        raise ValueError('The huffman tree is malformed.')
+    return root
+
+
+def decode(bits: str, codes: dict[int, str]) -> bytes:
+    '''Decodes a string of huffman coded bits, given each byte's code.'''
+    max_length: int = max(map(len, codes.values()))
+    lookup_bits: int = min(max_length, LOOKUP_BITS)
+
+    # For every possible lookup_bits long chunk, the byte its first code stands for and that code's length
+    table: dict[int, tuple[int, int]] = {}
+    long_codes: dict[str, int] = {}
+    for byte, code in codes.items():
+        if len(code) > lookup_bits:
+            long_codes[code] = byte
+            continue
+        free_bits: int = lookup_bits - len(code)
+        first: int = int(code, 2) << free_bits
+        for chunk in range(first, first + (1 << free_bits)):
+            table[chunk] = (byte, len(code))
+
+    padded: str = bits + '0' * max_length  # so the last chunk is never short
+    decoded: bytearray = bytearray()
+    position: int = 0
+    while position < len(bits):
+        found: tuple[int, int] | None = table.get(int(padded[position:position + lookup_bits], 2))
+        if found is None:  # a code longer than lookup_bits
+            found = next(((long_codes[code], length) for length in range(lookup_bits + 1, max_length + 1)
+                          if (code := padded[position:position + length]) in long_codes), None)
+            if found is None:
+                raise ValueError('The compressed data is corrupt.')
+        decoded.append(found[0])
+        position += found[1]
+
+    if position != len(bits):
+        raise ValueError('The compressed data is corrupt.')
+    return bytes(decoded)
 
 
 def decompress(data: bytes) -> bytes:
-    '''Takes some data compressed using huffman
-    encoding, decompresses it, then returns it.'''
-    # Convert from bytes to 8 bit binary strings and join them
-    full_binary: str = ''.join(INT_TO_BIN[byte] for byte in data)
+    '''Takes some data compressed using huffman encoding, decompresses it, then returns it.
+    Raises ValueError if the data is not valid compressed data.'''
+    if not data:
+        return b''
+    full_binary: str = bytes_to_bits(data)
+    padding_size: int = int(full_binary[:8], 2)
+    if len(full_binary) < 9 or padding_size > 7:
+        raise ValueError('The compressed data is corrupt.')
+    end: int = len(full_binary) - padding_size
 
-    inverse_tree: dict[str, int]
-    root: Node
-    compressed_data: str
-
-    # Check if custom tree bit is flagged
-    if int(full_binary[8]):
-        root, compressed_data = rebuild_huffman_tree(full_binary)
-        inverse_tree = {huffman_code: character for character, huffman_code in find_huffman_codes(root)[0].items()}
+    codes: dict[int, str]
+    if full_binary[8] == '1':  # custom tree
+        tree_size: int = int(full_binary[9:25], 2)
+        if 25 + tree_size > end:
+            raise ValueError('The compressed data is corrupt.')
+        codes = find_huffman_codes(rebuild_huffman_tree(full_binary[25:25 + tree_size]))[0]
+        compressed_data: str = full_binary[25 + tree_size:end]
     else:
-        # Seperate the padding size and compressed data, ignoring the padding
-        padding_size: int = BIN_TO_INT[full_binary[:8]]
-        compressed_data: str = full_binary[9:-padding_size] if padding_size else full_binary[9:]
-        inverse_tree = INVERSE_STANDARD_TREE
+        codes = STANDARD_TREE
+        compressed_data = full_binary[9:end]
 
-    # Reverse the encoding, then return
-    decompressed_data: list[int] = []
-    current_code: str = ''
-    for bit in compressed_data:
-        current_code += bit  # add the next bit
-
-        if current_code in inverse_tree:
-            decompressed_data.append(inverse_tree[current_code])
-            current_code = ''  # reset the code
-
-    percentage_saved: float = (len(decompressed_data) - len(data)) / len(decompressed_data) * 100
-    if len(decompressed_data) < 40:
-        print(f'Comp Msg: {bytes(decompressed_data[:40])}..., Percentage Saved: {percentage_saved:.3f}%')
-    return bytes(decompressed_data)
+    return decode(compressed_data, codes)
 
 
 def testing():
     from time import perf_counter
 
-    with open('Cryptography/TestFiles/md.txt', 'rb') as file:
+    with open('crypto/TestFiles/md.txt', 'rb') as file:
         doc = file.read()
 
     # Compression

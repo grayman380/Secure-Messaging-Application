@@ -1,0 +1,484 @@
+"""
+Author: Ben Ross
+Date: 20/01/22
+Outline:
+Holds classes related to managing the connection between a client and peer
+Includes the Connection, Receive, and Peer classes.
+"""
+
+# Python Imports
+import os
+import shlex
+import socket
+from collections.abc import Callable
+from hashlib import pbkdf2_hmac
+from threading import RLock, Thread
+
+from crypto.aes import aes_encrypt
+from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
+from crypto.huffman import compress, decompress
+from crypto.signal_protocol import DoubleRatchet
+from protocol import Protocol, ProtocolError
+
+# Local Imports
+from receiver import Receiver
+
+# Global Variables
+SERVER_UID: str = '0'*16
+MAX_SEND_SIZE: int = 1024 * 1024 * 100  # 100 MB
+RECEIVED_FILES_FOLDER: str = 'ReceivedFiles'
+FILE_COMMAND: str = '<FILE>'
+FILENAME_START, FILENAME_END = b'<STARTFILENAME>', b'<ENDFILENAME>'
+# How much this user's sent messages are kept in case they have to be sent again: see wins_tie_break()
+RESEND_LIMIT: int = 10 * 1024 * 1024  # 10 MB
+
+# Sender names passed to a connection's display function. Anything else is the peer's nickname.
+SENDER_YOU: str = 'You'
+SENDER_SYSTEM: str = 'System'
+
+
+def safe_filename(name: str) -> str:
+    """Makes a filename chosen by the peer safe to save: no folders (so it can't point outside the
+    received files folder), no control characters, and not hidden or empty."""
+    name = os.path.basename(name.replace('\\', '/'))
+    name = ''.join(char for char in name if char.isprintable()).strip().lstrip('.')
+    return name[:200] or 'received_file'
+
+
+def unused_path(folder: str, filename: str) -> str:
+    """A path in folder for filename that doesn't overwrite an existing file: 'name (2).txt' etc."""
+    stem, extension = os.path.splitext(filename)
+    candidate: str = os.path.join(folder, filename)
+    number: int = 2
+    while os.path.exists(candidate):
+        candidate = os.path.join(folder, f'{stem} ({number}){extension}')
+        number += 1
+    return candidate
+
+
+def path_from_command(text: str) -> str:
+    """The file path typed (or dragged into the terminal) after the file command. Handles quotes,
+    backslash-escaped spaces and ~."""
+    try:
+        parts: list[str] = shlex.split(text)
+        text = parts[0] if len(parts) == 1 else text
+    except ValueError:  # e.g. an unmatched quote: use what was typed
+        pass
+    return os.path.expanduser(text.strip())
+
+
+def print_message(sender: str, message: str) -> None:
+    """Default display for a connection: print each line to the terminal."""
+    print(f'{sender}: {message}')
+
+
+class Peer:
+    """Essentially a wrapper for a uid"""
+    def __init__(self, uid: str, nickname: str) -> None:
+        self.uid: str = uid
+        # The nickname can't be one of the reserved sender names, or the peer's messages would display as yours
+        self.nickname: str = nickname if nickname and nickname not in (SENDER_YOU, SENDER_SYSTEM) else uid
+
+
+class Connection:
+    """Management of an end-to-end encrypted conversation with one peer.
+
+    The connection has no user interface of its own. Everything the user should see
+    (messages from the peer, their own messages, system notices) is passed to
+    display(sender, message), and the interface sends with send(text)."""
+
+    def __init__(self, *args, display: Callable[[str, str], None] = print_message) -> None:
+        self.uid: str = args[0]
+        self.sock: socket.socket = args[1]
+        self.receiver: Receiver = args[2]
+        self.peer: Peer = args[3]
+        self.server_shared_key: bytes = args[4]
+        self.ec: EllipticCurve = args[5]
+        self.IK: EllipticCurveKeys = args[6]
+        self.SPK: EllipticCurveKeys = args[7]
+        self.OPKs: list[EllipticCurveKeys] = args[8]
+        self.client_connections = args[9]
+        self.client_connections.append(self)
+        self.display: Callable[[str, str], None] = display
+
+        self.send_kill_command: bool = True
+        self.killed_by_server: bool = False
+        self.running: bool = True
+        self.double_ratchet: DoubleRatchet
+        self.use_double_ratchet: bool = False
+        self.is_initiator: bool = False  # True if this user started the X3DH (played Alice)
+
+        # If both users open the chat at the same moment, both start an X3DH (see wins_tie_break()):
+        # peer_also_initiated is set on the winner, which then quietly skips the loser's messages from
+        # its abandoned session. The loser keeps what it sent in to_resend, to send again once it's switched
+        self.peer_also_initiated: bool = False
+        self.to_resend: list[bytes] | None = None
+        self.to_resend_size: int = 0
+
+        self.EKa: EllipticCurveKeys = self.ec.generate_key_pair()
+        # The double ratchet's state is shared by encrypting (sending, from the UI or a file thread)
+        # and decrypting (the receive thread). Changing it from two threads at once can encrypt a
+        # message the peer can't decrypt, so every ratchet operation holds this lock
+        self.ratchet_lock: RLock = RLock()
+
+    def establish(self) -> bool:
+        """Performs the X3DH with the peer, then starts receiving their messages. Blocks until the
+        session is set up, so call it from a background thread. Returns False if the connection
+        was closed (e.g. kill_instance() was called) before the session was set up."""
+        self.perform_x3dh()
+        if not (self.running and self.use_double_ratchet):
+            return False
+
+        self.get_peer_messages_thread: Thread = Thread(target=self.get_data_from_peer, daemon=True)
+        self.get_peer_messages_thread.start()
+        return True
+
+    #####################################################################################
+    # SENDING DATA METHODS
+    def send_data(self, data: bytes, sender: str = '') -> None:
+        """Sends some data to the sender given (peer associated with this connection is default).
+        Sends in an envelope of (recipient, message). Safe to call from more than one thread."""
+        with self.ratchet_lock:  # held until sent, so messages go out in the order the ratchet numbered them
+            self._send_data(data, sender)
+
+    def _send_data(self, data: bytes, sender: str) -> None:
+        e2e_encrypted_data: bytes = data
+        if not sender:  # default is self.peer.uid
+            sender = self.peer.uid
+
+            # Encrypt data with the double ratchet if it has been established, and the message
+            if self.use_double_ratchet:
+                e2e_encrypted_data = self.double_ratchet.ratchet_encrypt(data)
+                self.keep_in_case_of_resend(data)
+
+        # Pack into an envelope, and encrypt the data with the shared server key
+        envelope: bytes = Protocol.pack_envelope(sender, e2e_encrypted_data)
+        fully_encrypted_data: bytes = aes_encrypt(envelope, self.server_shared_key)
+
+        # Check if the data size is too big
+        if len(fully_encrypted_data) > MAX_SEND_SIZE:
+            self.display(SENDER_SYSTEM, 'Sending too much data. Cannot send more than 100 MB')
+            return
+
+        data_length: bytes = len(fully_encrypted_data).to_bytes(4, 'big')
+        self.sock.sendall(data_length + fully_encrypted_data)
+
+    def send_file(self, command: str) -> None:
+        """Sends a file. command is what the user typed after <FILE>: the file's path.
+        Compressing a large file takes a moment, so call this from a background thread."""
+        file_path: str = path_from_command(command)
+        if not os.path.isfile(file_path):
+            self.display(SENDER_SYSTEM, f"There's no file at '{file_path}'.")
+            return
+
+        filename: str = os.path.basename(file_path)
+        self.display(SENDER_SYSTEM, f"Sending '{filename}'…")
+        try:
+            with open(file_path, 'rb') as file:
+                contents: bytes = file.read()
+        except OSError as error:
+            self.display(SENDER_SYSTEM, f"Couldn't read '{filename}': {error.strerror or error}.")
+            return
+
+        self.send_data(FILENAME_START + filename.encode() + FILENAME_END + compress(contents, True))
+        self.display(SENDER_SYSTEM, f"Sent '{filename}'.")
+
+    def send(self, message: str) -> None:
+        """Sends a line of text typed by the user. '<FILE> [file path]' sends a file instead."""
+        if self.is_file_command(message):
+            self.send_file(message[len(FILE_COMMAND):])
+        else:
+            self.display(SENDER_YOU, message)
+            self.send_data(message.encode())
+
+    @staticmethod
+    def is_file_command(message: str) -> bool:
+        return message.startswith(FILE_COMMAND)
+
+    #####################################################################################
+    # RECEIVE DATA METHODS
+
+    def are_msgs_waiting_from_sender(self, sender: str) -> bool:
+        """Returns whether or not there are any messages from the given
+        sender in the queue."""
+        return bool(self.receiver.msg_queue.get(sender, False))
+
+    def pop_msg_from_queue(self, sender: str) -> bytes:
+        """Pops and returns the latest message from the specific sender
+        from the msg queue shared between the client, all connections,
+        and the receiver."""
+        return self.receiver.msg_queue[sender].pop(0)
+
+    def receive_file(self, file_data_with_header: bytes) -> None:
+        """Saves a file the peer sent in the received files folder. The file is not opened: it came
+        from someone else, and opening it could run it."""
+        try:
+            filename_end_idx: int = file_data_with_header.index(FILENAME_END)
+            filename: str = safe_filename(file_data_with_header[len(FILENAME_START):filename_end_idx]
+                                          .decode(errors='replace'))
+            contents: bytes = decompress(file_data_with_header[filename_end_idx + len(FILENAME_END):])
+        except ValueError:
+            self.display(SENDER_SYSTEM, f'{self.peer.nickname} sent a file that could not be read.')
+            return
+
+        try:
+            os.makedirs(RECEIVED_FILES_FOLDER, exist_ok=True)
+            save_path: str = unused_path(RECEIVED_FILES_FOLDER, filename)
+            with open(save_path, 'xb') as file:  # x: never overwrite
+                file.write(contents)
+        except OSError as error:
+            self.display(SENDER_SYSTEM, f"Couldn't save the file '{filename}' from {self.peer.nickname}: "
+                                        f'{error.strerror or error}.')
+            return
+        # Shown like any other message from them, not as a notice
+        self.display(self.peer.nickname, f'Sent a file: {filename} (saved as {save_path})')
+
+    def get_data_from_peer(self) -> None:
+        """Runs on it's own thread. Constantly queries the client's message queue (via the Receive object)."""
+        while self.receiver.running and self.running:
+            if not self.receiver.wait_for(lambda: self.are_msgs_waiting_from_sender(self.peer.uid)):
+                continue
+
+            # Get and decrypt data. One bad message mustn't stop every later one being received
+            encrypted_message: bytes = self.pop_msg_from_queue(self.peer.uid)
+            if (late_init := self.decode_x3dh_init(encrypted_message)) is not None:
+                self.handle_late_x3dh_init(late_init)
+                continue
+            try:
+                with self.ratchet_lock:
+                    decrypted_message: bytes = self.double_ratchet.ratchet_decrypt(encrypted_message)
+            except Exception:  # noqa: BLE001 - the ratchet and AES raise bare Exceptions
+                if not self.peer_also_initiated:  # else: from the peer's abandoned session, expected
+                    self.display(SENDER_SYSTEM, f"A message from {self.peer.nickname} couldn't be decrypted, "
+                                                'so it was skipped.')
+                continue
+
+            # The peer is using this session, so both ended up in the same one
+            self.peer_also_initiated = False
+            self.stop_keeping_for_resend()
+
+            if decrypted_message == b'KILLCONNECTION':  # Check if kill command as been sent
+                self.send_kill_command = False
+                self.kill_instance()
+            elif decrypted_message.startswith(FILENAME_START):  # check if a file was sent
+                self.receive_file(decrypted_message)
+            else:
+                self.display(self.peer.nickname, decrypted_message.decode(errors='replace'))
+
+    #####################################################################################
+    # EXTENDED TRIPLE DIFFIE-HELLMAN METHODS
+    def find_x3dh_message(self, uid: str, expected: str) -> tuple[int, dict] | None:
+        """Finds the newest valid `expected` control message queued from uid.
+        Returns its index in the queue and the decoded message, or None if there isn't one."""
+        queue: list[bytes] = self.receiver.msg_queue.get(uid, [])
+        for idx in range(len(queue) - 1, -1, -1):  # newest first
+            message: bytes = queue[idx]
+            if not message.startswith(b'{'):  # not a JSON control message (e.g. a ratchet-encrypted message)
+                continue
+            try:
+                decoded: dict = Protocol.decode(message, self.ec, expected)
+            except ProtocolError:
+                continue
+            if decoded.get('peer_uid', self.peer.uid) == self.peer.uid:  # a bundle for a different chat isn't ours
+                return idx, decoded
+        return None
+
+    def decode_x3dh_init(self, message: bytes) -> dict | None:
+        """Returns message decoded if it's an X3DHInit, else None (e.g. it's encrypted with the ratchet)."""
+        if not message.startswith(b'{'):
+            return None
+        try:
+            return Protocol.decode(message, self.ec, 'X3DHInit')
+        except ProtocolError:
+            return None
+
+    def remove_prekey_bundles(self) -> None:
+        """Removes bundles for this peer left in the queue by an earlier request that wasn't used."""
+        while (found := self.find_x3dh_message(SERVER_UID, 'PrekeyBundle')) is not None:
+            del self.receiver.msg_queue[SERVER_UID][found[0]]
+
+    def perform_x3dh(self) -> None:
+        """Performs the Extended Triple Diffie-Hellman (3XDH):
+        Waits for either a PrekeyBundle from the server (this user is Alice) or an
+        X3DHInit message from this connection's peer (this user is Bob).
+
+        Messages queued from the peer are kept if they were sent after their X3DHInit:
+        the peer may already be chatting while waiting for this user to connect."""
+        # The queue lists are shared with the receiver thread, so they're only ever changed in place
+        peer_queue: list[bytes] = self.receiver.msg_queue.setdefault(self.peer.uid, [])
+        self.receiver.msg_queue.setdefault(SERVER_UID, [])
+
+        # If the peer has already sent an X3DHInit, this user is playing the role of Bob
+        if self.find_x3dh_message(self.peer.uid, 'X3DHInit') is None:
+            self.is_initiator = True
+            # This user is alice. Anything already queued from the peer is left over from an
+            # earlier conversation and can't be decrypted by the new double ratchet, so drop it
+            peer_queue.clear()
+            self.remove_prekey_bundles()
+            # Request the server gives you bob's prekey bundle
+            self.send_data(Protocol.encode('EstablishConnection', peer_uid=self.peer.uid), SERVER_UID)
+
+        while self.receiver.running and self.running:  # run until it finds a valid message
+            received_before_looking: int = self.receiver.messages_received
+            if self.try_x3dh_messages():
+                return
+            # Nothing yet: sleep until another message arrives
+            self.receiver.wait_for(lambda before=received_before_looking: self.receiver.messages_received != before)
+
+    def try_x3dh_messages(self) -> bool:
+        """Starts the session if the message it needs has arrived. Returns whether it was started."""
+        peer_queue: list[bytes] = self.receiver.msg_queue[self.peer.uid]
+
+        # Only this connection's peer may start the X3DH, not any other user
+        if (found := self.find_x3dh_message(self.peer.uid, 'X3DHInit')) is not None:
+            idx, init = found
+            if self.is_initiator and self.wins_tie_break():
+                # Both opened the chat at once. This user stays alice and the peer will switch to bob,
+                # so their X3DHInit is dropped. Keep waiting for this user's prekey bundle
+                del peer_queue[idx]
+                self.peer_also_initiated = True
+            else:  # this user is bob (or was alice and lost the tie-break)
+                self.is_initiator = False
+                self.bob_x3dh(init)
+                # Drop the X3DHInit and anything older (from earlier conversations). Keep what
+                # alice sent after it: those are messages from this conversation, waiting to be shown
+                del peer_queue[:idx + 1]
+                return True
+
+        # This user is alice, getting bob's prekey bundle from the server
+        if self.is_initiator and (found := self.find_x3dh_message(SERVER_UID, 'PrekeyBundle')) is not None:
+            idx, bundle = found
+            del self.receiver.msg_queue[SERVER_UID][idx]
+            self.alice_x3dh(bundle)
+            return True
+        return False
+
+    def wins_tie_break(self) -> bool:
+        """If both users open the chat at the same moment, each asks the server for the other's
+        prekey bundle and plays alice, and they end up in two different sessions that can't read
+        each other's messages. Both users settle it the same way: the lower unique ID stays alice
+        and the other switches to bob, using the X3DHInit the winner sent."""
+        return self.uid < self.peer.uid
+
+    def handle_late_x3dh_init(self, init: dict) -> None:
+        """Handles an X3DHInit that arrives after this user's session started, which happens when
+        both users opened the chat at the same moment (see wins_tie_break())."""
+        if not self.is_initiator:
+            return  # this user is already bob in the peer's session: nothing to settle
+
+        if self.wins_tie_break():
+            self.peer_also_initiated = True  # the peer will switch to this user's session
+            return
+
+        # Switch to the peer's session. The peer couldn't read anything sent in this user's
+        # session, so send it again in theirs
+        with self.ratchet_lock:
+            resend: list[bytes] = self.to_resend or []
+            self.stop_keeping_for_resend()
+            self.is_initiator = False
+            self.bob_x3dh(init)
+            for data in resend:
+                self._send_data(data, '')
+
+    def keep_in_case_of_resend(self, data: bytes) -> None:
+        """Keeps a message this user sent in case wins_tie_break() means sending it again. That
+        can only happen to the user who would lose the tie-break, before the peer has replied."""
+        if self.to_resend is None:
+            return
+        self.to_resend_size += len(data)
+        if self.to_resend_size > RESEND_LIMIT:  # e.g. a big file: don't hold on to it
+            self.stop_keeping_for_resend()
+            return
+        self.to_resend.append(data)
+
+    def stop_keeping_for_resend(self) -> None:
+        self.to_resend = None
+        self.to_resend_size = 0
+
+    def alice_x3dh(self, bob_prekey_bundle: dict) -> None:
+        """This function follows the steps that Alice takes during the X3DH algorithm.
+        bob_prekey_bundle is a validated PrekeyBundle message."""
+
+        # Split bob's prekey bundle into the relevant data
+        ipk_bob: tuple[int, int] = self.ec.decompress_point(bob_prekey_bundle['IPK'])
+        spk_bob: tuple[int, int] = self.ec.decompress_point(bob_prekey_bundle['SPK'])
+        signature: bytes = bob_prekey_bundle['signature']
+
+        # Verify signature
+        if not self.ec.verify(signature, bob_prekey_bundle['SPK'], ipk_bob):
+            raise Exception('Requested user\'s signature is invalid')
+
+        # Perform the Diffie-Hellman exchanges and combine them
+        dh1: bytes = self.ec.encode_point(self.ec.multiply(self.IK.private, spk_bob))
+        dh2: bytes = self.ec.encode_point(self.ec.multiply(self.EKa.private, ipk_bob))
+        dh3: bytes = self.ec.encode_point(self.ec.multiply(self.EKa.private, spk_bob))
+        dhs: bytes = dh1 + dh2 + dh3
+
+        # Handle the case that a one-time key was also transmitted
+        opk_exists: bool = 'OPK' in bob_prekey_bundle
+        public_opk_bob: tuple[int, int] = (0, 0)  # default
+        if opk_exists:  # if an OPK was given
+            public_opk_bob: tuple[int, int] = bob_prekey_bundle['OPK']
+            dhs += self.ec.encode_point(self.ec.multiply(self.EKa.private, public_opk_bob))
+
+        # Produce the shared secret, build the double ratchet and encrypt the initial message
+        shared_secret = pbkdf2_hmac('sha3_512', dhs, b'', 10000, 32)
+        self.double_ratchet = DoubleRatchet(self.ec, shared_secret, ipk_bob)
+        ciphertext: bytes = self.double_ratchet.ratchet_encrypt(f'{self.uid} has requested to chat'.encode())
+
+        # Build the initial message, then send the data to bob
+        data_dict: dict[str, tuple[int, int] | bytes] = {
+            'IPKa': self.IK.public, 'EPKa': self.EKa.public, 'ciphertext': ciphertext
+        }
+        if opk_exists:
+            data_dict['OPKb'] = public_opk_bob
+        self.send_data(Protocol.encode('X3DHInit', **data_dict))
+
+        if not self.wins_tie_break():  # the peer may yet turn out to have started a session too
+            self.to_resend = []
+        self.use_double_ratchet = True
+
+    def bob_x3dh(self, initial_message: dict) -> None:
+        """This function follows the steps that Bob takes during the X3DH algorithm.
+        initial_message is a validated X3DHInit message: IPKa, EPKa, ciphertext and optionally OPKb."""
+
+        # Split Alice's prekey message into the relevant data
+        ipk_alice: tuple[int, int] = initial_message['IPKa']
+        epk_alice: tuple[int, int] = initial_message['EPKa']
+        ciphertext: bytes = initial_message['ciphertext']
+
+        # Perform the Diffie-Hellman exchanges and combine them
+        dh1: bytes = self.ec.encode_point(self.ec.multiply(self.SPK.private, ipk_alice))
+        dh2: bytes = self.ec.encode_point(self.ec.multiply(self.IK.private, epk_alice))
+        dh3: bytes = self.ec.encode_point(self.ec.multiply(self.SPK.private, epk_alice))
+        dhs: bytes = dh1 + dh2 + dh3
+
+        # Test if OPK was used and find the private component relating to the compressed public
+        if 'OPKb' in initial_message:
+            for key in self.OPKs:
+                if key.public == initial_message['OPKb']:
+                    dhs += self.ec.encode_point(self.ec.multiply(key.private, epk_alice))
+
+        # Produce sharered secret, build double ratchet and decrypt initial message
+        shared_secret = pbkdf2_hmac('sha3_512', dhs, b'', 10000, 32)
+        self.double_ratchet = DoubleRatchet(self.ec, shared_secret, self.IK)
+        self.double_ratchet.ratchet_decrypt(ciphertext)  # the initial message: '<uid> has requested to chat'
+
+        self.use_double_ratchet = True
+
+    #####################################################################################
+    # MISCELLANEOUS METHODS
+    def kill_instance(self):
+        """Ends the conversation: tells the peer (if the session was set up) and stops receiving.
+        Also cancels establish() if it is still waiting for the peer."""
+        if self.send_kill_command:
+            if self.use_double_ratchet:  # the peer can only read KILLCONNECTION once the ratchet exists
+                self.send_data(b'KILLCONNECTION')
+        elif self.killed_by_server:
+            self.display(SENDER_SYSTEM, 'Lost connection to the server.')
+        else:
+            self.display(SENDER_SYSTEM, f'{self.peer.nickname} has closed the connection.')
+
+        self.running = False
+        if self in self.client_connections:       # sometimes self isn't in the list. No idea why.
+            self.client_connections.remove(self)  # Doing this means no matter what, the connection is removed
