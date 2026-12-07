@@ -19,6 +19,7 @@ from connections import (
     path_from_command,
     safe_filename,
 )
+from crypto.aes import InvalidTag
 from crypto.huffman import compress, decompress
 from receiver import Receiver
 
@@ -118,7 +119,10 @@ class TestFileTransfer(unittest.TestCase):
     def test_missing_file_is_reported(self):
         self.connection.send('<FILE> nothing-here.txt')
         self.assertEqual(self.connection.sent, [])
-        self.assertIn("There's no file at", self.shown[-1][1])
+        message: str = self.shown[-1][1]
+        # A path without a folder is looked for in the current folder, and the message says where that is
+        self.assertIn(f"There's no file at '{os.path.join(os.getcwd(), 'nothing-here.txt')}'", message)
+        self.assertIn('drag the file into this window', message)
 
     def test_paths_typed_or_dragged_into_the_terminal(self):
         home = os.path.expanduser('~')
@@ -138,7 +142,7 @@ class FakeRatchet:
 
     def ratchet_decrypt(self, message: bytes) -> bytes:
         if message == b'bad':
-            raise Exception('Incorrect GMAC generated.')  # noqa: TRY002 - what the real ratchet raises
+            raise InvalidTag('Incorrect GMAC generated.')  # what the real ratchet raises
         return message
 
 

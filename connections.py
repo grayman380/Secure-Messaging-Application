@@ -170,9 +170,10 @@ class Connection:
     def send_file(self, command: str) -> None:
         """Sends a file. command is what the user typed after <FILE>: the file's path.
         Compressing a large file takes a moment, so call this from a background thread."""
-        file_path: str = path_from_command(command)
+        file_path: str = os.path.abspath(path_from_command(command))  # so the message says where it looked
         if not os.path.isfile(file_path):
-            self.display(SENDER_SYSTEM, f"There's no file at '{file_path}'.")
+            self.display(SENDER_SYSTEM, f"There's no file at '{file_path}'. Type the file's full path, or drag "
+                                        'the file into this window.')
             return
 
         filename: str = os.path.basename(file_path)
@@ -252,7 +253,7 @@ class Connection:
             try:
                 with self.ratchet_lock:
                     decrypted_message: bytes = self.double_ratchet.ratchet_decrypt(encrypted_message)
-            except Exception:  # noqa: BLE001 - the ratchet and AES raise bare Exceptions
+            except Exception:  # noqa: BLE001 - InvalidTag, or anything else that stops it decrypting
                 if not self.peer_also_initiated:  # else: from the peer's abandoned session, expected
                     self.display(SENDER_SYSTEM, f"A message from {self.peer.nickname} couldn't be decrypted, "
                                                 'so it was skipped.')

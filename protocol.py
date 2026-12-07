@@ -81,6 +81,7 @@ class Protocol:
     SERVER_UID: str = 'server'
     MAX_UID_LENGTH: int = 64  # longest uid an envelope may carry; real ones are at most 26 characters
     SUPPORTED_CURVES: tuple[str, ...] = ('P-224', 'P-256', 'P-384', 'P-521')
+    DEFAULT_CURVE: str = 'P-521'  # the strongest: a server uses it unless started with another
 
     MAX_MESSAGE_SIZE: int = 64 * 1024  # control messages are small; refuse anything bigger before parsing
     MAX_OPKS: int = 100
@@ -88,7 +89,14 @@ class Protocol:
     _HEX_COORDINATE = re.compile(r'[0-9a-f]{1,140}')  # 521-bit coordinates are at most 131 hex digits
 
     SCHEMAS: dict[str, dict[str, Field]] = {  # noqa: RUF012
-        # Client -> server: start of the ECDHE_ECDSA handshake (sent before encryption is set up)
+        # Server -> client: the first message on every connection, before encryption is set up. The
+        # server chooses the curve, so everyone on a server uses the same one and can talk to each other.
+        # It isn't signed, but it doesn't need to be: the curve name is part of the signed ServerHello,
+        # and the server refuses a handshake on any other curve, so changing it only stops the connection
+        'ServerCurve': {
+            'curve_name': Field('curve'),
+        },
+        # Client -> server: start of the ECDHE_ECDSA handshake, on the curve from ServerCurve
         'InitDiffieHellman': {
             'curve_name': Field('curve'),
             'client_ephemeral_public': Field('point'),

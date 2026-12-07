@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Secure Messenger
+Comment=End-to-end encrypted chat
+Exec=secure-messenger
+Icon=secure-messenger
+Terminal=true
+Categories=Network;Chat;
+Keywords=chat;messenger;encrypted;secure;

@@ -97,11 +97,17 @@ class ServerSocket(Thread):
 
     #####################################################################################
     # SERVER COMMAND METHODS
+    def send_curve(self) -> None:
+        '''Tells the client which curve this server uses: the first message on every connection.'''
+        self.send_data(Protocol.encode('ServerCurve', curve_name=self.server.curve_name))
+
     def initial_ecdhe_ecdsa(self, data_dict: dict) -> None:
         '''Ephemeral ECDH signed with ECDSA'''
         # Unload the curve name and the client's ephemeral public key
         curve_name: str = data_dict['curve_name']
         client_ephemeral_public: tuple[int, int] = data_dict['client_ephemeral_public']
+        if curve_name != self.server.curve_name:  # everyone on a server must use its curve (see ServerCurve)
+            raise ProtocolError(f'This server uses {self.server.curve_name}, not {curve_name}')
 
         # Build ec object and load keys from file
         with open(SERVER_KEYS_PATH, 'r') as file:
@@ -197,9 +203,6 @@ class ServerSocket(Thread):
         bob: ServerSocket | None = self.server.online.get(requested)
         if bob is None or not hasattr(bob, 'encoded_SPK'):
             print(f'{requested} is offline or has not shared a prekey bundle')
-            return
-        if bob.ec.name != self.ec.name:
-            print(f'{self.uid} and {requested} are using different curves')
             return
 
         # Send bob's prekey bundle. The one-time prekey is optional in X3DH, so it is left out once they run out
@@ -335,6 +338,11 @@ class ServerSocket(Thread):
         recipient: str
         message: bytes
 
+        try:
+            self.send_curve()
+        except OSError:  # the client has already gone
+            self.disconnect()
+
         while self.running:
             try:
                 recipient, message = self.receive_data()
@@ -343,17 +351,18 @@ class ServerSocket(Thread):
                     self.disconnect()
             except OSError:  # socket closed
                 self.disconnect()
-            except Exception as error:  # noqa: BLE001 - any bad message (incl. AES failures, a bare Exception) drops this client
+            except Exception as error:  # noqa: BLE001 - any bad message (incl. InvalidTag) drops this client
                 print(f'\nDropping {self.uid or bold(self.sockname)}: {type(error).__name__}: {error}')
                 self.disconnect()
 
 
 class Server(Thread):
 
-    def __init__(self, host, port) -> None:
+    def __init__(self, host, port, curve_name: str = Protocol.DEFAULT_CURVE) -> None:
         super().__init__(daemon=True)
         self.host: str = host
         self.port: int = port
+        self.curve_name: str = curve_name  # every client of this server uses it: see ServerCurve
 
         self.connections: list[ServerSocket] = []
         self.online: dict[str, ServerSocket] = {}
@@ -456,7 +465,7 @@ class Server(Thread):
         self.sock.bind((self.host, self.port))
 
         self.sock.listen(1)
-        print(f'Listening at {self.sock.getsockname()}')
+        print(f'Listening at {self.sock.getsockname()}, using curve {self.curve_name}')
         print(f"\nThis server's words are:  {' '.join(self.words)}\n"
               'Share them with the people who use this server, by a channel you trust (in person, a message\n'
               "you know is from you...). The app shows them when it connects, so people can check they've\n"
@@ -500,6 +509,9 @@ if __name__ == '__main__':
     parser: ArgumentParser = ArgumentParser(description='Chat App Server')
     parser.add_argument('-host', metavar='HOST', type=str, default='NoneGiven', help='IP Address')
     parser.add_argument('-port', metavar='PORT', type=int, default=6174, help='TCP port(default 6174)')
+    parser.add_argument('-curve', metavar='CURVE', default=Protocol.DEFAULT_CURVE, choices=Protocol.SUPPORTED_CURVES,
+                        help=f'The elliptic curve everyone on this server uses (default {Protocol.DEFAULT_CURVE}): '
+                             + ', '.join(Protocol.SUPPORTED_CURVES))
     parser.add_argument('-refreshkeys', dest='refreshkeys', default=False, action='store_true',
                         help='Refresh the server\'s keys')
 
@@ -519,7 +531,7 @@ if __name__ == '__main__':
         refresh_server_keys()
 
     # Create and start server thread
-    server = Server(args.host, args.port)
+    server = Server(args.host, args.port, args.curve)
     server.start()
 
     exit_thread: Thread = Thread(target=exit, args=(server,), daemon=True)

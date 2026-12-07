@@ -71,7 +71,7 @@ class FakeClient(Client):
     '''A Client whose network methods are scripted. Validation (is_uid_invalid) is the real one.'''
 
     def __init__(self, connect_error: str = '', host: str = '127.0.0.1') -> None:
-        super().__init__(host, 6174, 'P-256')
+        super().__init__(host, 6174)
         self.connect_error = connect_error
         self.connected_to: list[tuple[str, int]] = []
         self.identity = 'known'  # what server_identity() reports: most tests don't need the words check

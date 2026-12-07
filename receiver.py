@@ -82,7 +82,7 @@ class Receiver(Thread):
             if self.shared_key:  # decrypt if the shared key has been established (after initECDHE_ECDSA)
                 data = aes_decrypt(data, self.shared_key)
             return Protocol.unpack_envelope(data)
-        except Exception as error:  # noqa: BLE001 - aes_decrypt raises a bare Exception on tampering
+        except Exception as error:  # noqa: BLE001 - InvalidTag, ProtocolError, or anything else wrong with it
             print(f'Invalid message from the server: {error}')
             return ('', b'')
 

@@ -4,7 +4,13 @@ import os
 import unittest
 
 # Local Imports
-from crypto.aes import aes_encrypt, seperate_tag_and_iv_from_ciphertext
+from crypto.aes import (
+    InvalidTag,
+    aes_decrypt,
+    aes_encrypt,
+    generate_new_aes_key,
+    seperate_tag_and_iv_from_ciphertext,
+)
 
 PROJECT_ROOT: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -253,6 +259,27 @@ class TestAESGCM(unittest.TestCase):
 
         self.assertEqual(ciphertext.hex(), '5a8def2f0c9e53f1f75d7853659e2a20eeb2b22aafde6419a058ab4f6f746bf40fc0c3b780f244452da3ebf1c5d82cdea2418997200ef82e44ae7e3f')
         self.assertEqual(tag.hex(), 'a44a8266ee1c8eb0c8b5d4cf5ae9f19a')
+
+
+class TestErrors(unittest.TestCase):
+
+    def test_changed_data_or_the_wrong_key_raises_invalid_tag(self):
+        key = generate_new_aes_key()
+        encrypted = aes_encrypt(b'hello', key, aad=b'header')
+        self.assertEqual(aes_decrypt(encrypted, key, aad=b'header'), b'hello')
+        for name, data, decrypt_key, aad in [
+                ('a flipped bit', encrypted[:-1] + bytes([encrypted[-1] ^ 1]), key, b'header'),
+                ('a changed tag', bytes([encrypted[0] ^ 1]) + encrypted[1:], key, b'header'),
+                ('different associated data', encrypted, key, b'other'),
+                ('the wrong key', encrypted, generate_new_aes_key(), b'header')]:
+            with self.subTest(name), self.assertRaises(InvalidTag):
+                aes_decrypt(data, decrypt_key, aad=aad)
+
+    def test_invalid_key_sizes_raise_value_error(self):
+        with self.assertRaises(ValueError):
+            aes_encrypt(b'hello', bytes(20))
+        with self.assertRaises(ValueError):
+            generate_new_aes_key(100)
 
 
 if __name__ == '__main__':

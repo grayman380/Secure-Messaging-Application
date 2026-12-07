@@ -79,7 +79,7 @@ class TestKnownServers(unittest.TestCase):
         self.addCleanup(environment.stop)
 
     def client(self, host: str, port: int, keys: dict[str, bytes]) -> Client:
-        client = Client(host, port, 'P-256')
+        client = Client(host, port)
         client.server_fingerprint = server_fingerprint(keys)
         return client
 

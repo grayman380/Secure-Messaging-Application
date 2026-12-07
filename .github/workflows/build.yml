@@ -1,0 +1,48 @@
+# Builds the double-clickable app on macOS, Linux and Windows (PyInstaller can only build for the
+# platform it runs on). Run it from the Actions tab (Run workflow), or push a tag like v2.0.0. The
+# builds are attached to the run as artifacts: download them from the run's Summary page.
+name: Build app
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest      # Apple Silicon
+            app: dist/Secure Messenger.app/Contents/Resources/secure-messenger/secure-messenger
+          - os: ubuntu-latest
+            app: dist/secure-messenger/secure-messenger
+          - os: windows-latest    # gcc comes from the MinGW-w64 already on the runner
+            app: dist/secure-messenger/secure-messenger.exe
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-build.txt
+
+      - name: Build
+        run: python packaging/build.py
+
+      - name: Check the app starts and loads the AES library
+        shell: bash
+        run: '"${{ matrix.app }}" --help'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: secure-messenger-${{ runner.os }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error

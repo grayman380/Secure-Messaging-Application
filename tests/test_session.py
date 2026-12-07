@@ -11,10 +11,11 @@ from unittest import mock
 # Local Imports
 from client import SERVER_UID, Client, ClientError
 from connections import Connection, Peer, SessionError
+from crypto.aes import InvalidTag
 from crypto.elliptic_curves import EllipticCurve
 from crypto.server_words import server_words
 from crypto.signal_protocol import DoubleRatchet
-from protocol import Protocol
+from protocol import Protocol, ProtocolError
 from receiver import Receiver
 
 EC = EllipticCurve('P-256')
@@ -41,7 +42,7 @@ class TestRatchetRollback(unittest.TestCase):
         stranger = DoubleRatchet(EC, bytes(range(32)), bob_keys.public)  # a different session
 
         self.assertEqual(bob.ratchet_decrypt(alice.ratchet_encrypt(b'one')), b'one')
-        with self.assertRaises(Exception):  # noqa: B017 - AES raises a bare Exception
+        with self.assertRaises(InvalidTag):
             bob.ratchet_decrypt(stranger.ratchet_encrypt(b'not for this session'))
         # Without the rollback, the stranger's new ratchet key would have moved bob's ratchet on
         self.assertEqual(bob.ratchet_decrypt(alice.ratchet_encrypt(b'two')), b'two')
@@ -53,7 +54,7 @@ class TestRatchetRollback(unittest.TestCase):
         bob = DoubleRatchet(EC, bytes(32), bob_keys)
         message = alice.ratchet_encrypt(b'hello')
         tampered = message[:-1] + bytes([message[-1] ^ 1])
-        with self.assertRaises(Exception):  # noqa: B017
+        with self.assertRaises(InvalidTag):
             bob.ratchet_decrypt(tampered)
         self.assertEqual(bob.ratchet_decrypt(message), b'hello')
 
@@ -155,11 +156,11 @@ class TestPrekeyBundleSignature(unittest.TestCase):
 
 
 class TestServerHandshake(unittest.TestCase):
-    '''The client's side of the ECDHE_ECDSA handshake, against a scripted ServerHello.'''
+    '''The client's side of the ECDHE_ECDSA handshake, against a scripted ServerCurve and ServerHello.'''
 
     @classmethod
     def setUpClass(cls) -> None:
-        # The real server's identity keys, one per curve. The client uses P-256
+        # The real server's identity keys, one per curve. The server chooses P-256
         cls.identity = {name: EllipticCurve(name).generate_key_pair() for name in Protocol.SUPPORTED_CURVES}
         cls.public_keys = {name: EllipticCurve(name).encode_point(keys.public) for name, keys in cls.identity.items()}
 
@@ -175,14 +176,36 @@ class TestServerHandshake(unittest.TestCase):
                                document=self.document,
                                signature=EC.sign(signed, signing_key or self.server_keys.private))
 
-    def handshake(self, make_reply) -> Client:
-        '''Runs the client's handshake. make_reply gets the client's ephemeral public key and returns the ServerHello.'''
-        client = Client('127.0.0.1', 6174, 'P-256')
+    def handshake(self, make_reply, curve: str = 'P-256') -> Client:
+        '''Runs the client's handshake with a server that chooses curve. make_reply gets the client's
+        ephemeral public key and returns the ServerHello.'''
+        client = Client('127.0.0.1', 6174)
         sent: list[bytes] = []
         client.send_data_to_server = sent.append
-        client.get_data_from_server = lambda: make_reply(Protocol.decode(sent[0], EC)['client_ephemeral_public'])
+        replies = iter([lambda: Protocol.encode('ServerCurve', curve_name=curve),
+                        lambda: make_reply(Protocol.decode(sent[0], EC)['client_ephemeral_public'])])
+        client.get_data_from_server = lambda: next(replies)()
         client.initial_ecdhe_ecdsa()
         return client
+
+    def test_the_client_uses_the_servers_curve(self):
+        server_ephemeral = EC.generate_key_pair().public
+        client = self.handshake(lambda client_ephemeral: self.server_hello(client_ephemeral, server_ephemeral))
+        self.assertEqual((client.curve_name, client.ec.name), ('P-256', 'P-256'))
+
+    def test_a_changed_curve_is_caught(self):
+        # A man in the middle changes ServerCurve to P-384. The client's handshake is then on P-384, and
+        # the real server's reply, made on P-256, isn't valid on P-384
+        with self.assertRaises(ProtocolError):
+            self.handshake(lambda client_ephemeral: self.server_hello(EC.generate_key_pair().public,
+                                                                      EC.generate_key_pair().public), curve='P-384')
+
+    def test_the_first_message_must_be_the_curve(self):
+        client = Client('127.0.0.1', 6174)
+        client.send_data_to_server = lambda data: None
+        client.get_data_from_server = lambda: Protocol.encode('RegisterUID')
+        with self.assertRaises(ProtocolError):  # connect() turns it into a ClientError
+            client.initial_ecdhe_ecdsa()
 
     def test_a_genuine_server_hello_is_accepted(self):
         server_ephemeral = EC.generate_key_pair().public
@@ -226,7 +249,7 @@ class TestServerHandshake(unittest.TestCase):
 class TestServerReplies(unittest.TestCase):
 
     def test_replies_skip_prekey_bundles(self):
-        client = Client('127.0.0.1', 6174, 'P-256')
+        client = Client('127.0.0.1', 6174)
         client.receiver = Receiver(None, [])
         client.msg_queue = client.receiver.msg_queue
         bundle = prekey_bundle(HIGH_UID)
@@ -256,6 +279,8 @@ class TestReconnecting(unittest.TestCase):
             except OSError:  # closed by the test
                 return
             with sock:
+                curve = Protocol.pack_envelope(SERVER_UID, Protocol.encode('ServerCurve', curve_name='P-256'))
+                sock.sendall(len(curve).to_bytes(4, 'big') + curve)
                 frame = self.receive_frame(sock)
                 try:
                     _, data = Protocol.unpack_envelope(frame)
@@ -282,7 +307,7 @@ class TestReconnecting(unittest.TestCase):
         return sock.recv(size, socket.MSG_WAITALL)
 
     def test_leaving_then_connecting_again(self):
-        client = Client('127.0.0.1', self.port, 'P-256')
+        client = Client('127.0.0.1', self.port)
         client.connect()
         words = client.server_words
         client.disconnect()  # what leaving after seeing the words does
@@ -295,7 +320,7 @@ class TestReconnecting(unittest.TestCase):
     def test_being_dropped_during_the_handshake_is_an_error_not_a_lost_connection(self):
         self.drop_everyone = True
         lost: list[bool] = []
-        client = Client('127.0.0.1', self.port, 'P-256')
+        client = Client('127.0.0.1', self.port)
         with self.assertRaises(ClientError):
             client.connect(on_disconnect=lambda: lost.append(True))
         self.assertEqual(lost, [])  # the app closes itself when told the connection was lost

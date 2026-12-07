@@ -85,10 +85,10 @@ class Client:
 
     #####################################################################################
     # ADMINISTRATIVE METHODS
-    def __init__(self, host: str, port: int, curve_name: str) -> None:
+    def __init__(self, host: str, port: int) -> None:
         self.host: str = host
         self.port: int = port
-        self.curve_name = curve_name
+        self.curve_name: str = ''  # the server chooses it: set by connect()
 
         self.uid: str = ''
         self.connections: list[Connection] = []
@@ -320,7 +320,9 @@ class Client:
     # ENCRPYTION METHODS
     def initial_ecdhe_ecdsa(self):
         '''Ephemeral ECDH signed with ECDSA with the server'''
-        # Choose curve parameter and create ec object
+        # Use the curve the server chose. Everyone on a server uses its curve, so they can talk to each
+        # other. A changed curve name can't weaken the handshake: it's part of what the server signs
+        self.curve_name = Protocol.decode(self.get_data_from_server(), expected='ServerCurve')['curve_name']
         self.ec: EllipticCurve = EllipticCurve(self.curve_name)
 
         # Generate random integer and point on curve
@@ -380,8 +382,6 @@ if __name__ == '__main__':
                         help="The server's address. If left out, the app asks for it (remembering the last one)")
     parser.add_argument('-p', metavar='PORT', type=int, default=DEFAULT_PORT,
                         help=f'TCP port (default {DEFAULT_PORT})')
-    parser.add_argument('-c', metavar='CURVE', type=str, default='P-521', choices=Protocol.SUPPORTED_CURVES,
-                        help='Curve Parameter (default P-521)')
     args = parser.parse_args()
 
     from terminal_ui import (
@@ -389,7 +389,7 @@ if __name__ == '__main__':
     )
 
     # With no host, host is '' and the app starts by asking for the server's address
-    client: Client = Client(args.host, args.p, args.c)
+    client: Client = Client(args.host, args.p)
     try:
         MessengerApp(client).run()
     finally:
