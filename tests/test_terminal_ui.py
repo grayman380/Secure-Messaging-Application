@@ -246,6 +246,10 @@ class TestLoginScreen(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(app.screen.query_one('#server-words', Static).content), 'amber falcon river quiet orbit lantern')
             self.assertEqual(app.focused.id, 'trust')
             self.assertFalse(app.connected)  # no logging in until the words are accepted
+            await pilot.press('right')
+            self.assertEqual(app.focused.id, 'leave')
+            await pilot.press('right')
+            self.assertEqual(app.focused.id, 'trust')
 
             await pilot.press('enter')  # They match
             await wait_until(pilot, lambda: isinstance(app.screen, LoginScreen))
@@ -429,6 +433,11 @@ class TestLoginScreen(unittest.IsolatedAsyncioTestCase):
             await pilot.press('enter', *'secret', 'enter')
             await wait_until(pilot, lambda: isinstance(app.screen, RegisteredScreen))
             self.assertEqual(str(app.screen.query_one('#new-uid', Static).content), UID)
+            self.assertEqual(app.focused.id, 'continue')
+            await pilot.press('left')  # the buttons are a row: left and right move between them
+            self.assertEqual(app.focused.id, 'copy')
+            await pilot.press('left')  # and wrap round, like the tabs
+            self.assertEqual(app.focused.id, 'continue')
             await pilot.press('enter')  # Continue
             await wait_until(pilot, lambda: isinstance(app.screen, HomeScreen))
             self.assertIn(UID, str(app.screen.query_one('#my-uid', Static).content))

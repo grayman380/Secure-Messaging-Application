@@ -124,6 +124,21 @@ class OfMessengerApp:
         def app(self) -> 'MessengerApp': ...
 
 
+class ButtonRow(Horizontal):
+    '''A row of buttons. Left and right move between them (wrapping round at the ends), the way they
+    switch between the Log in and Register tabs, as well as Tab and Shift+Tab.'''
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding('left', 'move(-1)', show=False),
+        Binding('right', 'move(1)', show=False),
+    ]
+
+    def action_move(self, step: int) -> None:
+        buttons: list[Button] = [button for button in self.query(Button) if button.focusable]  # not disabled ones
+        if self.screen.focused in buttons:
+            buttons[(buttons.index(self.screen.focused) + step) % len(buttons)].focus()
+
+
 class TitleBar(Static):
     '''The line along the top: the app's name, then the screen's sub title (if any).'''
 
@@ -357,7 +372,7 @@ class CheckServerScreen(OfMessengerApp, Screen):
                 yield Static("If they match, you've reached the right server, and the app will remember it. If "
                              "they don't, someone may be pretending to be it: leave, and check with whoever runs it.",
                              classes='hint')
-            with Horizontal(classes='buttons'):
+            with ButtonRow(classes='buttons'):
                 if self.changed:  # the safe choice comes first, and has the focus
                     yield button('Leave', id='leave')
                     yield button('The new words match', id='trust')
@@ -557,7 +572,7 @@ class RegisteredScreen(OfMessengerApp, ModalScreen[None]):
             yield Static(self.uid, id='new-uid')
             yield Static('Save it: you need it to log in, and other people need it to message you. '
                          'You can only log in with it on this computer.', classes='hint')
-            with Horizontal(classes='buttons'):
+            with ButtonRow(classes='buttons'):
                 yield button('Copy ID', id='copy')
                 yield button('Continue', id='continue')
 
