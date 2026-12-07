@@ -58,6 +58,7 @@ class Field:
     required: bool = True
     length: int | None = None   # exact length (bytes)
     max_len: int | None = None  # maximum length (str, bytes) or item count (point_list)
+    secret: bool = False        # never shown by Protocol.describe(), e.g. in the server's log
 
 
 class Protocol:
@@ -105,14 +106,14 @@ class Protocol:
         'RegisterUID': {},
         'RegisterPassword': {
             'salt': Field('bytes', length=16),
-            'hashed_password': Field('bytes', length=64),  # pbkdf2_hmac('sha3_512', ...)
+            'hashed_password': Field('bytes', length=64, secret=True),  # pbkdf2_hmac('sha3_512', ...)
             'public_IKs': Field('curve_bytes_map'),
         },
         'LoginUID': {
             'uid': Field('uid'),
         },
         'LoginPassword': {
-            'password': Field('str', max_len=1024),
+            'password': Field('str', max_len=1024, secret=True),
         },
         'QueryUID': {
             'uid': Field('uid'),
@@ -226,6 +227,57 @@ class Protocol:
         curve_name: bytes = ec.name.encode('ascii')
         return (document + len(curve_name).to_bytes(1, 'big') + curve_name
                 + ec.encode_point(client_ephemeral_public) + ec.encode_point(server_ephemeral_public))
+
+    #####################################################################################
+    # DESCRIBING MESSAGES (FOR LOGS)
+    _LOGGABLE_NAME = re.compile(r'[a-z0-9-]{1,64}|P-\d{3}')  # uids and curve names: nothing that could mess up a terminal
+
+    @classmethod
+    def describe(cls, data: bytes) -> str:
+        '''A short, readable summary of a message for logs, like a repr: LoginUID(uid=spot-zero-window).
+        Keys and signatures are summarised, and secret fields (passwords) are never shown. A message
+        that isn't a known command shows as text if it's short plain text ("Login Successful"), and
+        otherwise just by its size, e.g. a relayed end-to-end encrypted message.
+
+        For logging anything received, so it never raises, and it doesn't validate the message: a
+        field that's invalid shows as <invalid>.'''
+        try:
+            raw = json.loads(bytes(data).decode('utf-8'))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raw = None
+        if isinstance(raw, dict) and raw.get('cmd') in cls.SCHEMAS:
+            schema: dict[str, Field] = cls.SCHEMAS[raw['cmd']]
+            fields: str = ', '.join(f'{name}={cls._describe_field(spec, raw[name])}'
+                                    for name, spec in schema.items() if name in raw)
+            return f"{raw['cmd']}({fields})"
+
+        if 0 < len(data) <= 64 and all(0x20 <= byte < 0x7f for byte in data):  # printable ASCII only
+            return f'"{bytes(data).decode("ascii")}"'
+        return f'<{len(data):,} bytes>'
+
+    @classmethod
+    def _describe_field(cls, spec: Field, value) -> str:
+        if spec.secret:
+            return '<hidden>'
+        match spec.kind:
+            case 'uid' | 'curve':
+                return value if isinstance(value, str) and cls._LOGGABLE_NAME.fullmatch(value) else '<invalid>'
+            case 'str':
+                return f'<{len(value)} characters>' if isinstance(value, str) else '<invalid>'
+            case 'bytes':
+                try:
+                    return f'<{len(b64decode(value, validate=True)):,} bytes>'
+                except (TypeError, ValueError):
+                    return '<invalid>'
+            case 'signature':
+                return '<signature>'
+            case 'point' | 'compressed_point':
+                return '<key>'
+            case 'point_list':
+                return f'<{len(value)} keys>' if isinstance(value, list) else '<invalid>'
+            case 'curve_bytes_map':
+                return f'<{len(value)} keys>' if isinstance(value, dict) else '<invalid>'
+        return '<…>'
 
     #####################################################################################
     # ENVELOPE

@@ -32,7 +32,14 @@ MAX_FRAME_SIZE: int = 1024 * 1024 * 101  # the client caps sends at 100 MB, plus
 PRE_LOGIN_COMMANDS: set[str] = {'RegisterUID', 'RegisterPassword', 'LoginUID', 'LoginPassword'}
 LOGGED_IN_COMMANDS: set[str] = {'QueryUID', 'SharePrekeyBundle', 'EstablishConnection'}
 
-SERVER_PRINTOUT_NAME = '     SERVER     '
+# The message log has a line per message, named for the client it's to or from:
+#     nurse-novel-chronic ──> LoginUID(uid=nurse-novel-chronic)    the client sent it to the server
+#     nurse-novel-chronic <── "Login Successful"                   the server sent it to the client
+#     nurse-novel-chronic ──> tomorrow-level-reduce: <72 bytes>    the server passed it on to another user
+# Names are padded to the longest seen so far, so the arrows line up without a lot of empty space
+TO_ARROW, FROM_ARROW = '──>', '<──'
+LOG_MIN_NAME_WIDTH: int = len('127.0.0.1:12345')
+log_name_width: int = LOG_MIN_NAME_WIDTH
 
 
 def refresh_server_keys():
@@ -53,6 +60,24 @@ def load_public_keys() -> dict[str, bytes]:
 
 def bold(text: str) -> str:
     return f'\033[1m{text}\033[22m'
+
+
+def format_address(sockname: tuple) -> str:
+    '''host:port, with brackets around an IPv6 host.'''
+    host, port = sockname[0], sockname[1]
+    return f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+
+
+def log_message(client: str, arrow: str, data: bytes, relayed_to: str = '') -> None:
+    '''Prints a line of the message log (see the top of this file). client is a uid, or the address
+    of a client that hasn't logged in yet, which is shown in bold. arrow is TO_ARROW for a message to
+    the server, or to relayed_to, and FROM_ARROW for one from the server.'''
+    global log_name_width
+    log_name_width = max(log_name_width, len(client))
+    padding: str = ' ' * (log_name_width - len(client))  # outside the bold: escape codes take up no room
+    name: str = client if Protocol.is_user_uid(client) else bold(client)
+    to: str = f'{relayed_to}: ' if relayed_to else ''
+    print(f'{name}{padding} {arrow} {to}{Protocol.describe(data)}')
 
 
 class ServerSocket(Thread):
@@ -168,7 +193,6 @@ class ServerSocket(Thread):
         X3DH, indicating that they are receiving a prekey bundle for use in a X3DH.'''
 
         requested: str = data_dict['peer_uid']
-        print(f'{self.uid} is trying to connect to {requested}')
 
         bob: ServerSocket | None = self.server.online.get(requested)
         if bob is None or not hasattr(bob, 'encoded_SPK'):
@@ -186,10 +210,7 @@ class ServerSocket(Thread):
 
     def handle_server_data(self, data: bytes) -> None:
         '''Handles all of the logic for server tasks'''
-        # Print the data received
-        printed_sender: str = self.uid if self.uid else self.sockname
-        to_print: bytes = data[:30] + b'...' if len(data) > 30 else data
-        print(f'{printed_sender} -> {SERVER_PRINTOUT_NAME}: {to_print}')
+        log_message(self.uid or self.sockname, TO_ARROW, data)
 
         # Only accept the commands that make sense at this stage of the session
         if not self.shared_key:
@@ -231,12 +252,11 @@ class ServerSocket(Thread):
     #####################################################################################
     # SENDING DATA METHODS
     def send_data(self, data: bytes, sender: str = SERVER_UID) -> None:
-        '''Sends some data to the socket (user). The sender is also noted.
-        The default is 16 zeroes, indicating the server is sending the message'''
-        printed_sender: str = SERVER_PRINTOUT_NAME if sender == SERVER_UID else sender
-        printed_receiver: str = self.uid if self.uid else self.sockname
-        to_print: bytes = data[:32] + b'...' if len(data) > 32 else data
-        print(f'{printed_sender} -> {printed_receiver}: {to_print}')
+        '''Sends some data to the socket (user). The sender is also noted.'''
+        if sender == SERVER_UID:
+            log_message(self.uid or self.sockname, FROM_ARROW, data)
+        else:  # passing on a message from another user
+            log_message(sender, TO_ARROW, data, relayed_to=self.uid)
 
         envelope: bytes = Protocol.pack_envelope(sender, data)
         encrypted_data: bytes = aes_encrypt(envelope, self.shared_key) if self.shared_key else envelope
@@ -319,12 +339,12 @@ class ServerSocket(Thread):
             try:
                 recipient, message = self.receive_data()
                 if not self.process_received_data(recipient, message):
-                    print(f'\n{self.sockname} has closed the connection')
+                    print(f'\n{self.uid or bold(self.sockname)} has closed the connection')
                     self.disconnect()
             except OSError:  # socket closed
                 self.disconnect()
             except Exception as error:  # noqa: BLE001 - any bad message (incl. AES failures, a bare Exception) drops this client
-                print(f'\nDropping {self.uid or self.sockname}: {type(error).__name__}: {error}')
+                print(f'\nDropping {self.uid or bold(self.sockname)}: {type(error).__name__}: {error}')
                 self.disconnect()
 
 
@@ -445,16 +465,16 @@ class Server(Thread):
         while self.running:
             # Accepting new connection
             sc, sockname = self.sock.accept()
-            sockname_str = bold(f'{sockname[0]}:{sockname[1]}')
-            print(f'\nAccepting new connection from {sockname_str}')
+            address: str = format_address(sockname)  # kept plain: log_message() bolds it, after padding
+            print(f'\nAccepting new connection from {bold(address)}')
 
             # Add to the active connections before starting, so a client that is dropped
             # straight away (e.g. for a malformed first message) can be removed again.
             # Use sockname rather than sc.getpeername(), which fails once the socket is closed.
-            server_socket: ServerSocket = ServerSocket(sc, sockname_str, self)  # Create a new thread
+            server_socket: ServerSocket = ServerSocket(sc, address, self)  # Create a new thread
             self.connections.append(server_socket)
             server_socket.start()  # Start new thread
-            print(f'Ready to receive message from {bold(sockname_str)}')
+            print(f'Ready to receive message from {bold(address)}')
 
 
 def exit(server: Server):
