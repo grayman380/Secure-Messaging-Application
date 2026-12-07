@@ -43,6 +43,7 @@ from textual.widgets import (
 # Local Imports
 from client import (
     DEFAULT_PORT,
+    NOT_REGISTERED_HERE,
     Client,
     ClientError,
     format_server_address,
@@ -468,6 +469,10 @@ class LoginScreen(OfMessengerApp, Screen):
 
         if error := self.app.client.is_uid_invalid(uid):
             self.show_message(f'That unique ID is invalid: {error}.')
+            self.query_one('#login-uid', Input).focus()
+            return
+        if not self.app.client.has_identity_keys(uid):
+            self.show_message(NOT_REGISTERED_HERE)
             self.query_one('#login-uid', Input).focus()
             return
         if not password:

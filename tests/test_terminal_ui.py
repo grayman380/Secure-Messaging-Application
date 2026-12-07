@@ -82,6 +82,7 @@ class FakeClient(Client):
         self.allow_connect = threading.Event()
         self.allow_connect.set()
         self.passwords = {UID: 'right'}
+        self.keys_here = {UID}  # the IDs registered on this computer
         self.online = {PEER_UID}
         self.calls: list[tuple] = []
         self.connection: FakeConnection | None = None
@@ -102,6 +103,9 @@ class FakeClient(Client):
 
     def disconnect(self) -> None:
         self.disconnected = True
+
+    def has_identity_keys(self, uid: str) -> bool:
+        return uid in self.keys_here
 
     def login(self, uid: str, password: str) -> None:
         self.calls.append(('login', uid, password))
@@ -325,6 +329,18 @@ class TestLoginScreen(unittest.IsolatedAsyncioTestCase):
             await pilot.press('enter', 'enter')
             self.assertIn('Enter your password', message(app))
             self.assertEqual(client.calls, [])
+
+    async def test_an_id_not_registered_on_this_computer_is_explained_before_sending(self):
+        client = FakeClient()
+        app = MessengerApp(client)
+        async with app.run_test() as pilot:
+            await wait_until(pilot, client.connected.is_set)
+            await type_into(pilot, '#login-uid', 'garden castle ocean')  # a real ID, but registered elsewhere
+            await pilot.press('enter', *'pw', 'enter')
+            self.assertIn("hasn't been registered on this computer", message(app))
+            self.assertEqual(app.focused.id, 'login-uid')
+            self.assertIsInstance(app.screen, LoginScreen)
+            self.assertEqual(client.calls, [])  # the server was never asked
 
     async def test_wrong_password_then_right_password(self):
         client = FakeClient()

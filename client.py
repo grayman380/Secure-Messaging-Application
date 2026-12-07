@@ -34,6 +34,8 @@ from receiver import Receiver
 
 # Global Variables
 SERVER_UID: str = Protocol.SERVER_UID
+NOT_REGISTERED_HERE: str = ("That unique ID hasn't been registered on this computer. "
+                            'You can only log in on the computer you registered on.')
 NO_OF_OKs: int = 20
 SERVER_RESPONSE_TIMEOUT: float = 30.0  # seconds to wait for the server to answer a request
 CONNECT_TIMEOUT: float = 10.0
@@ -186,6 +188,12 @@ class Client:
 
         return ''  # valid
 
+    @classmethod
+    def has_identity_keys(cls, uid: str) -> bool:
+        '''Whether this computer has the identity keys for uid, which are made when it registers.
+        Without them it can't log in here: the keys never leave the computer they were made on.'''
+        return os.path.exists(cls.identity_key_path(uid))
+
     @staticmethod
     def identity_key_path(uid: str) -> str:
         '''Where the identity keys for uid are kept on this computer. Keys saved by older versions
@@ -245,9 +253,8 @@ class Client:
         uid = Protocol.normalize_uid(uid)
         if error := self.is_uid_invalid(uid):
             raise ClientError(f'That unique ID is invalid: {error}.')
-        if not os.path.exists(self.identity_key_path(uid)):
-            raise ClientError("This computer doesn't have the identity keys for that unique ID, "
-                              'so it can only log in on the computer it was registered on.')
+        if not self.has_identity_keys(uid):  # the login screen checks this first, so normally never raised
+            raise ClientError(NOT_REGISTERED_HERE)
 
         # Tell the server the uid the user is trying to log in as, then the password
         self.send_data_to_server(Protocol.encode('LoginUID', uid=uid))
