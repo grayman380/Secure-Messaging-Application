@@ -2,6 +2,8 @@
 Run from the project root with the venv: ./venv/bin/python -m unittest tests.test_terminal_ui'''
 
 # Python Imports
+import os
+import tempfile
 import threading
 import time
 import unittest
@@ -13,12 +15,15 @@ from textual.widgets import Button, Input, Static, TabbedContent
 # Local Imports
 from client import Client, ClientError
 from connections import SENDER_SYSTEM, SENDER_YOU, Peer
+from paths import load_settings, save_setting
 from terminal_ui import (
     ChatScreen,
+    CheckServerScreen,
     HomeScreen,
     LoginScreen,
     MessengerApp,
     RegisteredScreen,
+    ServerScreen,
     plain,
     sanitise,
 )
@@ -65,9 +70,14 @@ class FakeConnection:
 class FakeClient(Client):
     '''A Client whose network methods are scripted. Validation (is_uid_invalid) is the real one.'''
 
-    def __init__(self, connect_error: str = '') -> None:
-        super().__init__('127.0.0.1', 6174, 'P-256')
+    def __init__(self, connect_error: str = '', host: str = '127.0.0.1') -> None:
+        super().__init__(host, 6174, 'P-256')
         self.connect_error = connect_error
+        self.connected_to: list[tuple[str, int]] = []
+        self.identity = 'known'  # what server_identity() reports: most tests don't need the words check
+        self.server_words = ['amber', 'falcon', 'river', 'quiet', 'orbit', 'lantern']
+        self.trusted = False
+        self.disconnected = False
         self.connected = threading.Event()
         self.allow_connect = threading.Event()
         self.allow_connect.set()
@@ -79,9 +89,19 @@ class FakeClient(Client):
     def connect(self, on_disconnect=None) -> None:
         self.on_disconnect = on_disconnect
         self.allow_connect.wait(5)
+        self.connected_to.append((self.host, self.port))
         if self.connect_error:
             raise ClientError(self.connect_error)
         self.connected.set()
+
+    def server_identity(self) -> str:
+        return self.identity
+
+    def trust_server(self) -> None:
+        self.trusted = True
+
+    def disconnect(self) -> None:
+        self.disconnected = True
 
     def login(self, uid: str, password: str) -> None:
         self.calls.append(('login', uid, password))
@@ -156,10 +176,102 @@ class TestLoginScreen(unittest.IsolatedAsyncioTestCase):
             await wait_until(pilot, lambda: not app.screen.query_one('#login-button', Button).disabled)
             self.assertFalse(app.screen.query_one('#message', Static).display)
 
-    async def test_connection_failure_exits_with_message(self):
-        app = MessengerApp(FakeClient(connect_error='Could not connect to the server'))
+    async def test_connection_failure_asks_for_the_server_again(self):
+        client = FakeClient(connect_error='Could not connect to the server')
+        app = MessengerApp(client)
         async with app.run_test() as pilot:
-            await wait_until(pilot, lambda: app.return_code == 1)
+            await wait_until(pilot, lambda: isinstance(app.screen, ServerScreen))
+            self.assertIn('Could not connect', message(app))
+            self.assertEqual(app.screen.query_one('#server-address', Input).value, '127.0.0.1')  # ready to correct
+            self.assertEqual(app.screen.query_one('#server-port', Input).value, '6174')
+            self.assertIsNone(app.return_code)  # still running
+
+            client.connect_error = ''
+            await pilot.press('enter', 'enter')  # Enter moves to the port box, then connects
+            await wait_until(pilot, lambda: isinstance(app.screen, LoginScreen))
+            await wait_until(pilot, lambda: not app.screen.query_one('#login-button', Button).disabled)
+
+    def use_fresh_data_folder(self) -> None:
+        '''Settings saved by other tests (like the last server) mustn't affect this one.'''
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        environment = mock.patch.dict(os.environ, {'SECURE_MESSENGER_DATA': folder.name})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    async def test_without_a_server_it_asks_for_one(self):
+        self.use_fresh_data_folder()
+        client = FakeClient(host='')
+        app = MessengerApp(client)
+        async with app.run_test() as pilot:
+            await wait_until(pilot, lambda: isinstance(app.screen, ServerScreen))
+            port_box = app.screen.query_one('#server-port', Input)
+            self.assertEqual(port_box.value, '6174')  # filled in with the usual port
+            self.assertEqual(client.connected_to, [])  # nothing is tried until an address is entered
+
+            await pilot.press('enter', 'enter')
+            self.assertIn("Enter the server's address", message(app))
+            self.assertEqual(app.focused.id, 'server-address')
+
+            await pilot.press(*'chat.example.com', 'enter')
+            self.assertEqual(app.focused.id, 'server-port')  # Enter moves on to the port
+            await pilot.press('backspace', 'backspace', 'backspace', 'backspace', *'7x0y00')
+            self.assertEqual(port_box.value, '7000')  # only digits
+            await pilot.press('enter')
+            await wait_until(pilot, lambda: isinstance(app.screen, LoginScreen))
+            self.assertEqual(client.connected_to, [('chat.example.com', 7000)])
+            await wait_until(pilot, lambda: not app.screen.query_one('#login-button', Button).disabled)
+            self.assertEqual((load_settings()['server'], load_settings()['port']), ('chat.example.com', 7000))
+
+    async def test_the_last_server_is_suggested(self):
+        self.use_fresh_data_folder()
+        save_setting('server', 'remembered.example.com')
+        save_setting('port', 7000)
+        app = MessengerApp(FakeClient(host=''))
+        async with app.run_test() as pilot:
+            await wait_until(pilot, lambda: isinstance(app.screen, ServerScreen))
+            self.assertEqual(app.screen.query_one('#server-address', Input).value, 'remembered.example.com')
+            self.assertEqual(app.screen.query_one('#server-port', Input).value, '7000')
+
+    async def test_a_new_server_shows_its_words_to_check(self):
+        client = FakeClient()
+        client.identity = 'new'
+        app = MessengerApp(client)
+        async with app.run_test() as pilot:
+            await wait_until(pilot, lambda: isinstance(app.screen, CheckServerScreen))
+            self.assertEqual(str(app.screen.query_one('#server-words', Static).content), 'amber falcon river quiet orbit lantern')
+            self.assertEqual(app.focused.id, 'trust')
+            self.assertFalse(app.connected)  # no logging in until the words are accepted
+
+            await pilot.press('enter')  # They match
+            await wait_until(pilot, lambda: isinstance(app.screen, LoginScreen))
+            await wait_until(pilot, lambda: not app.screen.query_one('#login-button', Button).disabled)
+            self.assertTrue(client.trusted)
+
+    async def test_leaving_a_server_whose_words_dont_match(self):
+        client = FakeClient()
+        client.identity = 'new'
+        app = MessengerApp(client)
+        async with app.run_test() as pilot:
+            await wait_until(pilot, lambda: isinstance(app.screen, CheckServerScreen))
+            await pilot.press('escape')
+            await wait_until(pilot, lambda: isinstance(app.screen, ServerScreen))
+            self.assertTrue(client.disconnected)
+            self.assertFalse(client.trusted)
+            self.assertIn("words didn't match", message(app))
+            self.assertEqual(app.screen.query_one('#server-address', Input).value, '127.0.0.1')  # ready to correct
+
+    async def test_changed_words_are_a_warning_and_leaving_is_the_default(self):
+        client = FakeClient()
+        client.identity = 'changed'
+        app = MessengerApp(client)
+        async with app.run_test() as pilot:
+            await wait_until(pilot, lambda: isinstance(app.screen, CheckServerScreen))
+            self.assertIn('have changed', str(app.screen.query_one('#words-warning', Static).content))
+            self.assertEqual(app.focused.id, 'leave')  # pressing Enter without reading is the safe choice
+            await pilot.press('enter')
+            await wait_until(pilot, lambda: isinstance(app.screen, ServerScreen))
+            self.assertFalse(client.trusted)
 
     async def test_uid_field_only_accepts_valid_characters(self):
         app = MessengerApp(FakeClient())

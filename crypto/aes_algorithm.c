@@ -1,6 +1,9 @@
 /*
-AES-GCM, loaded by aes.py. Rebuild the library after changing this file:
-    clang -O2 -shared -fPIC -o aes_algorithm.so aes_algorithm.c
+AES-GCM, loaded by aes.py. Rebuild the library after changing this file, from the crypto folder:
+    macOS:    clang -O2 -shared -fPIC -o aes_algorithm.so aes_algorithm.c
+    Linux:    gcc -O2 -shared -fPIC -o aes_algorithm.so aes_algorithm.c
+    Windows:  gcc -O2 -shared -o aes_algorithm.dll aes_algorithm.c        (MinGW-w64)
+              cl /O2 /LD aes_algorithm.c /Fe:aes_algorithm.dll           (Visual Studio)
 -O2 matters: without it everything runs about 5 times slower.
 */
 #include <stdio.h>
@@ -8,9 +11,15 @@ AES-GCM, loaded by aes.py. Rebuild the library after changing this file:
 #include <stdbool.h>
 #include <stdlib.h>
 #include <inttypes.h>
-#include <math.h>
 
 #define BLOCK_SIZE 16
+
+/* Windows DLLs only make visible what's marked for export (Visual Studio needs this; MinGW exports everything anyway) */
+#ifdef _WIN32
+#define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
 
 unsigned char sbox[256] = {
     0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
@@ -486,7 +495,7 @@ void generateTag(unsigned char *tag, unsigned char J0[BLOCK_SIZE], unsigned char
 }
 
 
-void aesGCMEncrypt(
+EXPORT void aesGCMEncrypt(
     unsigned char *key,
     unsigned char *plaintext,
     unsigned char *aad,
@@ -535,7 +544,7 @@ void aesGCMEncrypt(
     }
 
 
-bool aesGCMDecrypt(
+EXPORT bool aesGCMDecrypt(
     unsigned char *key,
     unsigned char *ciphertext,
     unsigned char *aad,

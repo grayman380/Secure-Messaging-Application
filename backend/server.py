@@ -20,11 +20,13 @@ from threading import Thread
 # Local Imports
 from crypto.aes import aes_decrypt, aes_encrypt
 from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
+from crypto.server_words import server_words
 from protocol import Protocol, ProtocolError
 
 # Global Variables
 CHARACTER_SET: set[str] = set(ascii_lowercase + digits)
 SERVER_UID: str = '0'*16
+SERVER_KEYS_PATH: str = './backend/ServerKeys.json'
 RECV_BUFFER_SIZE: int = 64 * 1024
 MAX_FRAME_SIZE: int = 1024 * 1024 * 101  # the client caps sends at 100 MB, plus some headroom
 
@@ -34,12 +36,20 @@ LOGGED_IN_COMMANDS: set[str] = {'QueryUID', 'SharePrekeyBundle', 'EstablishConne
 
 
 def refresh_server_keys():
-    '''Generates new elliptic curve keys for each curve size and saves them'''
+    '''Generates new elliptic curve keys for each curve size and saves them. This changes the
+    server's words, so the new ones have to be shared with the people who use it.'''
     print('Generating New Server Keys... ', end='', flush=True)
     key_dict: dict[str, dict[str, int]] = EllipticCurve.generate_keys_for_all_curves()
-    with open('./backend/ServerKeys.json', 'w') as file:
+    with open(SERVER_KEYS_PATH, 'w') as file:
         dump(key_dict, file)
     print('Done')
+
+
+def load_public_keys() -> dict[str, bytes]:
+    '''The server's public identity keys, {curve name: compressed point}, as sent in a ServerHello.'''
+    with open(SERVER_KEYS_PATH, 'r') as file:
+        key_dict: dict[str, dict[str, int]] = load(file)
+    return {name: keys['CompressedPublic'].to_bytes(EllipticCurve(name).cpwps, 'big') for name, keys in key_dict.items()}
 
 
 class ServerSocket(Thread):
@@ -66,19 +76,22 @@ class ServerSocket(Thread):
         client_ephemeral_public: tuple[int, int] = data_dict['client_ephemeral_public']
 
         # Build ec object and load keys from file
-        with open('./backend/ServerKeys.json', 'r') as file:
+        with open(SERVER_KEYS_PATH, 'r') as file:
             key_from_file = load(file)[curve_name]
         self.ec: EllipticCurve = EllipticCurve(curve_name)
         self.keys: EllipticCurveKeys = EllipticCurveKeys(key_from_file['CompressedPublic'],
                                                          key_from_file['Private'], self.ec)
 
-        # Generate random integer and point on curve. Build document and sign
+        # Generate random integer and point on curve. Build document and sign it together with both
+        # ephemeral keys, so the signature only fits this handshake
         ephemeral_keys: EllipticCurveKeys = self.ec.generate_key_pair()
         document: bytes = token_bytes(16) + bytes.fromhex('5341564557494e53544f4e534d495448')
-        signature: bytes = self.ec.sign(document, self.keys.private)
+        signed_data: bytes = Protocol.server_hello_signed_data(self.ec, document, client_ephemeral_public,
+                                                               ephemeral_keys.public)
+        signature: bytes = self.ec.sign(signed_data, self.keys.private)
 
-        # Send the server's public key, ephemeral public key, the document and signature
-        self.send_data(Protocol.encode('ServerHello', public_IKs=self.keys.public,
+        # Send the server's public keys (one per curve), ephemeral public key, the document and signature
+        self.send_data(Protocol.encode('ServerHello', server_keys=self.server.encoded_public_keys,
                                        public_EKs=ephemeral_keys.public,
                                        document=document, signature=signature))
 
@@ -325,6 +338,10 @@ class Server(Thread):
 
         self.running: bool = True
 
+        # The public identity keys, sent in every ServerHello, and the words they give
+        self.encoded_public_keys: dict[str, bytes] = load_public_keys()
+        self.words: list[str] = server_words(self.encoded_public_keys)
+
         # Database stuff
         self.setup_database()
 
@@ -417,6 +434,10 @@ class Server(Thread):
 
         self.sock.listen(1)
         print(f'Listening at {self.sock.getsockname()}')
+        print(f"\nThis server's words are:  {' '.join(self.words)}\n"
+              'Share them with the people who use this server, by a channel you trust (in person, a message\n'
+              "you know is from you...). The app shows them when it connects, so people can check they've\n"
+              'reached this server and not someone pretending to be it.\n')
 
         while self.running:
             # Accepting new connection
@@ -470,7 +491,7 @@ if __name__ == '__main__':
             args.host = 'localhost'  # default in case command goes wrong
 
     # Deal with refreshkeys
-    if args.refreshkeys or not path.exists('./backend/ServerKeys.json'):
+    if args.refreshkeys or not path.exists(SERVER_KEYS_PATH):
         refresh_server_keys()
 
     # Create and start server thread

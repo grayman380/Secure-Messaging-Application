@@ -18,6 +18,7 @@ from crypto.aes import aes_encrypt
 from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
 from crypto.huffman import compress, decompress
 from crypto.signal_protocol import DoubleRatchet
+from paths import received_files_dir
 from protocol import Protocol, ProtocolError
 
 # Local Imports
@@ -26,7 +27,6 @@ from receiver import Receiver
 # Global Variables
 SERVER_UID: str = '0'*16
 MAX_SEND_SIZE: int = 1024 * 1024 * 100  # 100 MB
-RECEIVED_FILES_FOLDER: str = 'ReceivedFiles'
 FILE_COMMAND: str = '<FILE>'
 FILENAME_START, FILENAME_END = b'<STARTFILENAME>', b'<ENDFILENAME>'
 # How much this user's sent messages are kept in case they have to be sent again: see wins_tie_break()
@@ -222,8 +222,9 @@ class Connection:
             return
 
         try:
-            os.makedirs(RECEIVED_FILES_FOLDER, exist_ok=True)
-            save_path: str = unused_path(RECEIVED_FILES_FOLDER, filename)
+            folder: str = received_files_dir()
+            os.makedirs(folder, exist_ok=True)
+            save_path: str = unused_path(folder, filename)
             with open(save_path, 'xb') as file:  # x: never overwrite
                 file.write(contents)
         except OSError as error:

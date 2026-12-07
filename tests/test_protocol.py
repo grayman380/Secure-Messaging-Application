@@ -46,7 +46,7 @@ class TestProtocol(unittest.TestCase):
     def test_round_trip_every_message(self):
         ec, keys, sig = self.ec, self.keys, self.signature
         self.round_trip('InitDiffieHellman', curve_name='P-256', client_ephemeral_public=keys.public)
-        self.round_trip('ServerHello', ec, public_IKs=keys.public, public_EKs=self.other.public,
+        self.round_trip('ServerHello', ec, server_keys=self.public_iks, public_EKs=self.other.public,
                         document=token_bytes(32), signature=sig)
         self.round_trip('RegisterUID')
         self.round_trip('RegisterPassword', salt=token_bytes(16), hashed_password=token_bytes(64),
@@ -135,9 +135,13 @@ class TestProtocol(unittest.TestCase):
                                             hashed_password=token_bytes(64),
                                             public_IKs={'P-256': self.public_iks['P-256']}))
         with self.assertRaises(ProtocolError):  # signature size depends on the curve
-            Protocol.decode(Protocol.encode('ServerHello', public_IKs=self.keys.public,
+            Protocol.decode(Protocol.encode('ServerHello', server_keys=self.public_iks,
                                             public_EKs=self.keys.public, document=token_bytes(32),
                                             signature=self.signature[:-1]), self.ec)
+        with self.assertRaises(ProtocolError):  # server_keys must cover every curve
+            Protocol.decode(Protocol.encode('ServerHello', server_keys={'P-256': self.public_iks['P-256']},
+                                            public_EKs=self.keys.public, document=token_bytes(32),
+                                            signature=self.signature), self.ec)
         with self.assertRaises(ProtocolError):  # too many one-time prekeys
             Protocol.decode(Protocol.encode('SharePrekeyBundle', encoded_SPK=self.ec.encode_point(self.keys.public),
                                             signature=self.signature,

@@ -7,15 +7,22 @@ One instance of this class belongs to one user, with
 one key per class. Key can be updated if needed.'''
 
 # Python Imports
-import secrets
 import ctypes
 import os
+import secrets
+import sys
 
 # Global Variables
 EXPANDED_KEY_SIZES = {16: 176, 24: 208, 32: 240}
 
-# Setup Ctypes
-AES = ctypes.CDLL(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'aes_algorithm.so'))
+# Setup Ctypes. The C code is compiled into a shared library, which Windows calls a DLL
+LIBRARY_NAME: str = 'aes_algorithm.dll' if sys.platform == 'win32' else 'aes_algorithm.so'
+LIBRARY_PATH: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), LIBRARY_NAME)
+try:
+    AES = ctypes.CDLL(LIBRARY_PATH)
+except OSError as error:
+    raise ImportError(f"Couldn't load the AES library {LIBRARY_PATH} ({error}). It has to be compiled for this "
+                      'computer first: see the commands at the top of crypto/aes_algorithm.c.') from error
 AES.aesGCMEncrypt.argtypes = (
     [ctypes.POINTER(ctypes.c_char)] * 4 +
     [ctypes.c_int, ctypes.c_long, ctypes.c_int, ctypes.c_int] +

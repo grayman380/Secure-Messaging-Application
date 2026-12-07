@@ -88,9 +88,12 @@ class Protocol:
             'curve_name': Field('curve'),
             'client_ephemeral_public': Field('point'),
         },
-        # Server -> client: reply to InitDiffieHellman
+        # Server -> client: reply to InitDiffieHellman. signature is over server_hello_signed_data(), not
+        # just document, so it can't be reused in another handshake or with a different ephemeral key.
+        # server_keys has the server's public identity key for every curve: the one for the client's
+        # curve checks the signature, and all of them together give the server's words
         'ServerHello': {
-            'public_IKs': Field('point'),
+            'server_keys': Field('curve_bytes_map'),
             'public_EKs': Field('point'),
             'document': Field('bytes', length=32),
             'signature': Field('signature'),
@@ -203,6 +206,22 @@ class Protocol:
         for name, value in raw.items():
             message[name] = cls._decode_value(schema[name], name, value, ec)
         return message
+
+    #####################################################################################
+    # HANDSHAKE
+    @staticmethod
+    def server_hello_signed_data(ec: EllipticCurve, document: bytes, client_ephemeral_public: tuple[int, int],
+                                 server_ephemeral_public: tuple[int, int]) -> bytes:
+        '''What the server signs in its ServerHello, and the client checks the signature against.
+
+        The document alone isn't enough: it says nothing about the keys the connection's encryption
+        is made from, so a man in the middle could reuse a real ServerHello's signature with his own
+        ephemeral key. Signing both ephemeral keys ties the signature to this one handshake (the
+        client's key is new every time), and the curve name stops it being read on another curve.
+        Points are encoded at a fixed length for the curve, so the parts can't run into each other.'''
+        curve_name: bytes = ec.name.encode('ascii')
+        return (document + len(curve_name).to_bytes(1, 'big') + curve_name
+                + ec.encode_point(client_ephemeral_public) + ec.encode_point(server_ephemeral_public))
 
     #####################################################################################
     # ENVELOPE

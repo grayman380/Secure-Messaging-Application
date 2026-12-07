@@ -11,7 +11,9 @@ waiting for the server, and update the screen with the result.
 '''
 
 # Python Imports
+import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -37,8 +39,16 @@ from textual.widgets import (
 )
 
 # Local Imports
-from client import Client, ClientError
+from client import (
+    DEFAULT_PORT,
+    Client,
+    ClientError,
+    format_server_address,
+    parse_host,
+    parse_port,
+)
 from connections import SENDER_SYSTEM, SENDER_YOU, Connection, Peer
+from paths import load_settings, save_setting
 
 # Global Variables
 USER, PEER, SYSTEM = 'user', 'peer', 'system'  # kinds of message, which decide how they are drawn
@@ -176,6 +186,158 @@ class UIDInput(Input):
 
 #########################################################################################
 # LOGIN
+def clipboard_command() -> list[str] | None:
+    '''The program that puts text on the clipboard on this computer, if there is one. The escape
+    code Textual copies with (OSC 52) is ignored by many terminals, macOS Terminal included.'''
+    if sys.platform == 'darwin':
+        return ['pbcopy']
+    if sys.platform == 'win32':
+        return ['clip']
+    if os.environ.get('WAYLAND_DISPLAY') and shutil.which('wl-copy'):
+        return ['wl-copy']
+    if shutil.which('xclip'):
+        return ['xclip', '-selection', 'clipboard']
+    if shutil.which('xsel'):
+        return ['xsel', '--clipboard', '--input']
+    return None
+
+
+#########################################################################################
+# CHOOSING A SERVER
+class ServerScreen(Screen):
+    '''Asks for the server's address. Shown first when none was given on the command line (as when
+    the app is double-clicked), and whenever connecting fails, so the address can be corrected.'''
+
+    def __init__(self, error: str = '') -> None:
+        super().__init__()
+        self.error: str = error
+
+    def compose(self) -> ComposeResult:
+        yield TitleBar()
+        with Vertical(id='server-box', classes='form'):
+            yield Static('Which server do you want to use? Ask whoever runs it for its address, and '
+                         f'its port if it isn\'t {DEFAULT_PORT}.', classes='hint')
+            yield Label('Server address')
+            yield field(Input(placeholder='e.g. 192.168.1.20 or chat.example.com', max_length=255,
+                              id='server-address'))
+            yield Label('Port')
+            yield field(Input(str(DEFAULT_PORT), restrict=r'[0-9]*', max_length=5, id='server-port'))
+            yield button('Connect', id='connect')
+            yield Static('', id='message')
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.sub_title = 'Choose a server'
+        client: Client = self.app.client
+        # The server that was just tried, or else the last one that worked
+        if client.host:
+            host, port = client.host, client.port
+        else:
+            settings: dict = load_settings()
+            host, port = str(settings.get('server', '')), settings.get('port', DEFAULT_PORT)
+        address_input: Input = self.query_one('#server-address', Input)
+        address_input.value = host
+        address_input.cursor_position = len(host)
+        self.query_one('#server-port', Input).value = str(port)
+        address_input.focus()
+        self.show_message(self.error)
+
+    def show_message(self, text: str, kind: str = 'error') -> None:
+        message: Static = self.query_one('#message', Static)
+        message.update(plain(text))
+        message.set_classes(kind)
+        message.display = bool(text)
+
+    def set_busy(self, busy: bool) -> None:
+        for widget in (self.query_one('#server-address', Input), self.query_one('#server-port', Input),
+                       self.query_one('#connect', Button)):
+            widget.disabled = busy
+
+    @on(Input.Submitted, '#server-address')
+    def address_entered(self) -> None:
+        self.query_one('#server-port', Input).focus()
+
+    @on(Input.Submitted, '#server-port')
+    @on(Button.Pressed, '#connect')
+    def submit(self) -> None:
+        address_input: Input = self.query_one('#server-address', Input)
+        port_input: Input = self.query_one('#server-port', Input)
+        try:
+            host: str = parse_host(address_input.value)
+        except ValueError as error:
+            self.show_message(str(error))
+            address_input.focus()
+            return
+        try:
+            port: int = parse_port(port_input.value)
+        except ValueError as error:
+            self.show_message(str(error))
+            port_input.focus()
+            return
+        self.app.client.host, self.app.client.port = host, port
+        self.set_busy(True)
+        self.show_message(f'Connecting to {format_server_address(host, port)}…', 'busy')
+        self.app.connect_to_server()
+
+    def connect_failed(self, error: str) -> None:
+        self.set_busy(False)
+        self.show_message(error)
+        self.query_one('#server-address', Input).focus()
+
+
+class CheckServerScreen(Screen):
+    '''Shows the server's words (see crypto/server_words.py), so the user can check they match the
+    ones whoever runs the server gave them. Shown the first time the user connects to a server at
+    an address, and as a warning if a server they have used before now has different words.'''
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding('escape', 'leave', 'Leave this server')]
+
+    def __init__(self, changed: bool) -> None:
+        super().__init__()
+        self.changed: bool = changed  # True: a server the user has confirmed before, with different words now
+
+    def compose(self) -> ComposeResult:
+        client: Client = self.app.client
+        address: str = format_server_address(client.host, client.port)
+        yield TitleBar()
+        with Vertical(id='check-box', classes='form'):
+            if self.changed:
+                yield Static(f"Warning: the words for {address} have changed since you last used it.",
+                             id='words-warning')
+                yield Static('That happens if whoever runs it made new keys, but also if someone is pretending '
+                             'to be it. Only continue if whoever runs it has told you these new words:', classes='hint')
+            else:
+                yield Static(f'Check these words match the ones whoever runs {address} gave you:', classes='hint')
+            yield Static(' '.join(client.server_words), id='server-words')
+            if not self.changed:
+                yield Static("If they match, you've reached the right server, and the app will remember it. If "
+                             "they don't, someone may be pretending to be it: leave, and check with whoever runs it.",
+                             classes='hint')
+            with Horizontal(classes='buttons'):
+                if self.changed:  # the safe choice comes first, and has the focus
+                    yield button('Leave', id='leave')
+                    yield button('The new words match', id='trust')
+                else:
+                    yield button('They match', id='trust')
+                    yield button('Leave', id='leave')
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.sub_title = "Check the server's words"
+        self.query_one('#leave' if self.changed else '#trust', Button).focus()
+
+    @on(Button.Pressed, '#trust')
+    def trust(self) -> None:
+        self.app.server_verified()
+
+    @on(Button.Pressed, '#leave')
+    def action_leave(self) -> None:
+        self.app.leave_server("You left the server because its words didn't match. Check the address, and "
+                              'check the words with whoever runs it.')
+
+
+#########################################################################################
+# LOGGING IN AND REGISTERING
 class LoginScreen(Screen):
     '''Log in with an existing unique ID, or register a new one.'''
 
@@ -189,7 +351,7 @@ class LoginScreen(Screen):
         client: Client = self.app.client
         yield TitleBar()
         with Vertical(id='login-box', classes='form'):
-            yield Static(f'Connecting to {client.host}:{client.port}…', id='message', classes='busy')
+            yield Static(f'Connecting to {format_server_address(client.host, client.port)}…', id='message', classes='busy')
             with TabbedContent(id='tabs'):
                 with TabPane('Log in', id='login-tab'):
                     yield Label('Unique ID')
@@ -209,6 +371,8 @@ class LoginScreen(Screen):
 
     def on_mount(self) -> None:
         self.query_one('#login-uid', Input).focus()
+        if self.app.connected:  # connected on the server screen, before this screen was shown
+            self.server_connected()
 
     def server_connected(self) -> None:
         '''Called by the app once it has connected to the server.'''
@@ -647,7 +811,7 @@ class MessengerApp(App):
         height: auto;
         margin-bottom: 1;
     }
-    HomeScreen #message {
+    HomeScreen #message, ServerScreen #message {
         margin-top: 1;
     }
     #message.error {
@@ -656,10 +820,15 @@ class MessengerApp(App):
     #message.busy {
         color: $secondary;
     }
-    #new-uid {
+    #new-uid, #server-words {
         text-style: bold;
         color: $accent;
         margin: 1 0;
+    }
+    #words-warning {
+        color: $error;
+        text-style: bold;
+        margin-top: 1;
     }
     #my-uid-row {
         height: auto;
@@ -835,23 +1004,54 @@ class MessengerApp(App):
         return super().run(*args, **kwargs)
 
     async def on_mount(self) -> None:
+        if not self.client.host:  # no server given (e.g. the app was double-clicked): ask for one
+            await self.push_screen(ServerScreen())
+            return
         # Wait for the login screen to finish mounting first: if the connection fails straight
-        # away, the app exits, and that must not happen while the screen is still being built
+        # away, the screen is switched, and that must not happen while it's still being built
         await self.push_screen(self.login_screen)
         self.connect_to_server()
 
-    @work(thread=True, exit_on_error=False)
+    @work(thread=True, exit_on_error=False, exclusive=True, group='server')
     def connect_to_server(self) -> None:
         try:
             self.client.connect(on_disconnect=self.server_lost_from_thread)
         except ClientError as error:
-            self.call_from_thread(self.exit, None, 1, str(error))
+            self.call_from_thread(self.connect_failed, str(error))
             return
         self.call_from_thread(self.server_connected)
 
+    def connect_failed(self, error: str) -> None:
+        '''Lets the user correct the address or try again, rather than closing the app.'''
+        if isinstance(self.screen, ServerScreen):
+            self.screen.connect_failed(error)
+        else:
+            self.switch_screen(ServerScreen(error))
+
     def server_connected(self) -> None:
+        '''Connected and the handshake checked out: now the user checks the server's words, unless
+        they confirmed them for this address before and the server's keys haven't changed.'''
+        identity: str = self.client.server_identity()
+        if identity == 'known':
+            self.server_verified()
+        else:
+            self.switch_screen(CheckServerScreen(changed=identity == 'changed'))
+
+    def leave_server(self, reason: str) -> None:
+        '''Disconnects from a server whose words the user didn't accept, and lets them choose another.'''
+        self.client.disconnect()
+        self.switch_screen(ServerScreen(reason))
+
+    def server_verified(self) -> None:
+        self.client.trust_server()
         self.connected = True
-        self.login_screen.server_connected()
+        save_setting('server', self.client.host)
+        save_setting('port', self.client.port)
+        if isinstance(self.screen, LoginScreen):
+            self.screen.server_connected()
+        else:  # coming from the server screen or the words check
+            self.login_screen = LoginScreen()
+            self.switch_screen(self.login_screen)
 
     def server_lost_from_thread(self) -> None:
         '''Called on the receiver's thread when the server goes away.'''
@@ -864,12 +1064,12 @@ class MessengerApp(App):
         self.switch_screen(HomeScreen())
 
     def copy_uid(self, uid: str) -> None:
-        '''Copies uid to the clipboard. On macOS this uses pbcopy, because Terminal.app ignores
-        the escape code Textual normally copies with.'''
+        '''Copies uid to the clipboard, with the system's clipboard program if there is one
+        (see clipboard_command), as well as the escape code Textual normally copies with.'''
         self.copy_to_clipboard(uid)
-        if sys.platform == 'darwin':
+        if command := clipboard_command():
             try:
-                subprocess.run(['pbcopy'], input=uid.encode(), check=True, timeout=5)
+                subprocess.run(command, input=uid.encode(), check=True, timeout=5)
             except (OSError, subprocess.SubprocessError):
                 pass
             else:

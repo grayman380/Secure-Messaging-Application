@@ -1,15 +1,18 @@
 '''Tests for setting up a session: what happens when both users open the chat at the same moment,
 and that a message the double ratchet can't decrypt doesn't break the session.
-No server is needed. Run from the project root: ./venv/bin/python -m unittest tests.test_session'''
+No real server is needed. Run from the project root: ./venv/bin/python -m unittest tests.test_session'''
 
 # Python Imports
+import socket
+import threading
 import unittest
 from unittest import mock
 
 # Local Imports
-from client import SERVER_UID, Client
+from client import SERVER_UID, Client, ClientError
 from connections import Connection, Peer
 from crypto.elliptic_curves import EllipticCurve
+from crypto.server_words import server_words
 from crypto.signal_protocol import DoubleRatchet
 from protocol import Protocol
 from receiver import Receiver
@@ -141,6 +144,75 @@ class TestSimultaneousOpen(unittest.TestCase):
         self.assertEqual(len(connection.receiver.msg_queue[SERVER_UID]), 1)
 
 
+class TestServerHandshake(unittest.TestCase):
+    '''The client's side of the ECDHE_ECDSA handshake, against a scripted ServerHello.'''
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # The real server's identity keys, one per curve. The client uses P-256
+        cls.identity = {name: EllipticCurve(name).generate_key_pair() for name in Protocol.SUPPORTED_CURVES}
+        cls.public_keys = {name: EllipticCurve(name).encode_point(keys.public) for name, keys in cls.identity.items()}
+
+    def setUp(self) -> None:
+        self.server_keys = self.identity['P-256']
+        self.document = bytes(32)
+
+    def server_hello(self, client_ephemeral: tuple[int, int], server_ephemeral: tuple[int, int],
+                     signing_key: int | None = None) -> bytes:
+        '''A ServerHello with the real server's public keys, signed by the real server unless signing_key is given.'''
+        signed = Protocol.server_hello_signed_data(EC, self.document, client_ephemeral, server_ephemeral)
+        return Protocol.encode('ServerHello', server_keys=self.public_keys, public_EKs=server_ephemeral,
+                               document=self.document,
+                               signature=EC.sign(signed, signing_key or self.server_keys.private))
+
+    def handshake(self, make_reply) -> Client:
+        '''Runs the client's handshake. make_reply gets the client's ephemeral public key and returns the ServerHello.'''
+        client = Client('127.0.0.1', 6174, 'P-256')
+        sent: list[bytes] = []
+        client.send_data_to_server = sent.append
+        client.get_data_from_server = lambda: make_reply(Protocol.decode(sent[0], EC)['client_ephemeral_public'])
+        client.initial_ecdhe_ecdsa()
+        return client
+
+    def test_a_genuine_server_hello_is_accepted(self):
+        server_ephemeral = EC.generate_key_pair().public
+        client = self.handshake(lambda client_ephemeral: self.server_hello(client_ephemeral, server_ephemeral))
+        self.assertEqual(len(client.shared_key), 32)
+        self.assertEqual(client.server_words, server_words(self.public_keys))  # worked out, not sent
+
+    def test_copying_the_real_keys_without_the_private_key_fails(self):
+        # An impersonator can send the real server's public keys, so the words would match, but can
+        # only sign with a key of their own
+        impersonator = EC.generate_key_pair()
+        with self.assertRaisesRegex(ClientError, 'signature is invalid'):
+            self.handshake(lambda client_ephemeral: self.server_hello(client_ephemeral, EC.generate_key_pair().public,
+                                                                      signing_key=impersonator.private))
+
+    def test_a_recorded_server_hello_cannot_be_replayed(self):
+        recorded = self.server_hello(EC.generate_key_pair().public, EC.generate_key_pair().public)  # another client's
+        with self.assertRaisesRegex(ClientError, 'signature is invalid'):
+            self.handshake(lambda client_ephemeral: recorded)
+
+    def test_the_server_ephemeral_key_cannot_be_swapped(self):
+        def swapped(client_ephemeral):  # a real signature, with a man in the middle's ephemeral key put in its place
+            hello = Protocol.decode(self.server_hello(client_ephemeral, EC.generate_key_pair().public), EC)
+            return Protocol.encode('ServerHello', server_keys=hello['server_keys'], public_EKs=EC.generate_key_pair().public,
+                                   document=hello['document'], signature=hello['signature'])
+        with self.assertRaisesRegex(ClientError, 'signature is invalid'):
+            self.handshake(swapped)
+
+    def test_signed_data_depends_on_every_part(self):
+        keys = [EC.generate_key_pair().public for _ in range(3)]
+        base = Protocol.server_hello_signed_data(EC, self.document, keys[0], keys[1])
+        self.assertNotEqual(base, Protocol.server_hello_signed_data(EC, bytes([1]) + self.document[1:], keys[0], keys[1]))
+        self.assertNotEqual(base, Protocol.server_hello_signed_data(EC, self.document, keys[2], keys[1]))
+        self.assertNotEqual(base, Protocol.server_hello_signed_data(EC, self.document, keys[0], keys[2]))
+        self.assertNotEqual(base, Protocol.server_hello_signed_data(EC, self.document, keys[1], keys[0]))  # order matters
+        self.assertNotEqual(base, Protocol.server_hello_signed_data(EllipticCurve('P-384'), self.document,
+                                                                    EllipticCurve('P-384').generate_key_pair().public,
+                                                                    EllipticCurve('P-384').generate_key_pair().public))
+
+
 class TestServerReplies(unittest.TestCase):
 
     def test_replies_skip_prekey_bundles(self):
@@ -151,6 +223,72 @@ class TestServerReplies(unittest.TestCase):
         client.msg_queue[SERVER_UID] = [bundle, b'online']
         self.assertEqual(client.get_data_from_server(timeout=1), b'online')
         self.assertEqual(client.msg_queue[SERVER_UID], [bundle])  # left for the connection that asked for it
+
+
+class TestReconnecting(unittest.TestCase):
+    '''Connecting again after leaving a server (e.g. after not accepting its words), against a small
+    scripted server that, like the real one, drops a client whose first message isn't a plain InitDiffieHellman.'''
+
+    def setUp(self) -> None:
+        self.identity = {name: EllipticCurve(name).generate_key_pair() for name in Protocol.SUPPORTED_CURVES}
+        self.public_keys = {name: EllipticCurve(name).encode_point(keys.public) for name, keys in self.identity.items()}
+        self.listener = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(self.listener.close)
+        self.port: int = self.listener.getsockname()[1]
+        self.first_messages_ok: list[bool] = []
+        self.drop_everyone = False
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self) -> None:
+        while True:
+            try:
+                sock, _ = self.listener.accept()
+            except OSError:  # closed by the test
+                return
+            with sock:
+                frame = self.receive_frame(sock)
+                try:
+                    _, data = Protocol.unpack_envelope(frame)
+                    client_ephemeral = Protocol.decode(data, EC, expected='InitDiffieHellman')['client_ephemeral_public']
+                except Exception:  # noqa: BLE001 - anything unreadable: drop the client, as the real server does
+                    self.first_messages_ok.append(False)
+                    continue
+                self.first_messages_ok.append(True)
+                if self.drop_everyone:
+                    continue
+                server_ephemeral = EC.generate_key_pair().public
+                document = bytes(32)
+                signed = Protocol.server_hello_signed_data(EC, document, client_ephemeral, server_ephemeral)
+                hello = Protocol.encode('ServerHello', server_keys=self.public_keys, public_EKs=server_ephemeral,
+                                        document=document, signature=EC.sign(signed, self.identity['P-256'].private))
+                envelope = Protocol.pack_envelope(SERVER_UID, hello)
+                sock.sendall(len(envelope).to_bytes(4, 'big') + envelope)
+                while sock.recv(4096):  # until the client hangs up
+                    pass
+
+    @staticmethod
+    def receive_frame(sock: socket.socket) -> bytes:
+        size = int.from_bytes(sock.recv(4, socket.MSG_WAITALL), 'big')
+        return sock.recv(size, socket.MSG_WAITALL)
+
+    def test_leaving_then_connecting_again(self):
+        client = Client('127.0.0.1', self.port, 'P-256')
+        client.connect()
+        words = client.server_words
+        client.disconnect()  # what leaving after seeing the words does
+        self.assertEqual((client.shared_key, client.server_words), (b'', []))
+        client.connect()  # used to send its first message encrypted with the old key, and be dropped
+        self.assertEqual(client.server_words, words)
+        self.assertEqual(self.first_messages_ok, [True, True])
+        client.close()
+
+    def test_being_dropped_during_the_handshake_is_an_error_not_a_lost_connection(self):
+        self.drop_everyone = True
+        lost: list[bool] = []
+        client = Client('127.0.0.1', self.port, 'P-256')
+        with self.assertRaises(ClientError):
+            client.connect(on_disconnect=lambda: lost.append(True))
+        self.assertEqual(lost, [])  # the app closes itself when told the connection was lost
 
 
 if __name__ == '__main__':

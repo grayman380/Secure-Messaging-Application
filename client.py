@@ -14,12 +14,13 @@ ClientError with a message to show the user when something goes wrong.
 # Python Imports
 import json
 import os
+import shutil
 import socket
 import time
 from argparse import ArgumentParser
 from collections.abc import Callable
 from hashlib import pbkdf2_hmac
-from secrets import token_bytes
+from secrets import compare_digest, token_bytes
 from string import ascii_lowercase, digits
 
 # Local Imports
@@ -27,6 +28,8 @@ from connections import Connection, Peer
 from crypto.aes import aes_encrypt
 from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
 from crypto.helpful_functions import int_to_bytes
+from crypto.server_words import server_fingerprint, words_from_fingerprint
+from paths import identity_keys_dir, load_settings, save_setting
 from protocol import Protocol
 from receiver import Receiver
 
@@ -36,6 +39,9 @@ SERVER_UID: str = '0'*16
 NO_OF_OKs: int = 20
 SERVER_RESPONSE_TIMEOUT: float = 30.0  # seconds to wait for the server to answer a request
 CONNECT_TIMEOUT: float = 10.0
+DEFAULT_PORT: int = 6174
+# Before identity keys were kept in the per-user data folder, they were kept here, next to the code
+LEGACY_IDENTITY_KEYS_DIR: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'IdentityKeys')
 # Prekey bundles also come from the server, but they're for the Connection that asked for them, not
 # replies to the client's requests (a bundle can arrive late, after its connection stopped waiting)
 PREKEY_BUNDLE_PREFIX: bytes = b'{"cmd":"PrekeyBundle"'
@@ -43,6 +49,34 @@ PREKEY_BUNDLE_PREFIX: bytes = b'{"cmd":"PrekeyBundle"'
 
 class ClientError(Exception):
     '''Something went wrong that the user should be told about. str(error) is the message to show.'''
+
+
+def parse_host(text: str) -> str:
+    '''Checks a server's host name or IP address, as typed. An IPv6 address may be written in
+    brackets, as in [::1]. Raises ValueError with a message to show the user.'''
+    host: str = text.strip()
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1]
+    if not host:
+        raise ValueError("Enter the server's address.")
+    if host.count(':') == 1:  # host:port (a bare IPv6 address has several colons)
+        raise ValueError('Put the port in the Port box, not after the address.')
+    if any(char.isspace() or char in '[]/' for char in host):
+        raise ValueError("That address isn't valid.")
+    return host
+
+
+def parse_port(text: str) -> int:
+    '''Checks a port number, as typed. Raises ValueError with a message to show the user.'''
+    port: str = text.strip()
+    if not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError('The port must be a number from 1 to 65535.')
+    return int(port)
+
+
+def format_server_address(host: str, port: int) -> str:
+    '''host:port, for messages. IPv6 addresses are put in brackets.'''
+    return f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
 
 
 class Client:
@@ -62,10 +96,13 @@ class Client:
         self.registered_this_session: bool = False
         self.receiver: Receiver | None = None
         self.sock: socket.socket | None = None
+        self.server_fingerprint: bytes = b''  # set by connect(): see crypto/server_words.py
+        self.server_words: list[str] = []
 
     def connect(self, on_disconnect: Callable[[], None] | None = None) -> None:
         '''Connects to the server, starts receiving, and performs the initial key exchange.
         on_disconnect is called (from the receiver's thread) if the server later goes away.'''
+        self.forget_server()  # nothing from an earlier connection may be used on this one
         try:
             self.sock = socket.create_connection((self.host, self.port), timeout=CONNECT_TIMEOUT)
             self.sock.settimeout(None)
@@ -74,18 +111,61 @@ class Client:
                               f'({error.strerror or error}).') from error
 
         # Create and start receive thread
-        self.receiver = Receiver(self.sock, self.connections, on_disconnect)
+        # Not given on_disconnect yet: if the server drops the connection during the handshake,
+        # connect() raises ClientError, rather than the app hearing that an established connection was lost
+        self.receiver = Receiver(self.sock, self.connections)
         self.receiver.start()
         self.msg_queue: dict[str, list[bytes]] = self.receiver.msg_queue
 
-        # Perform the initial Diffie-Hellman exchange
+        # Perform the initial Diffie-Hellman exchange. If it fails, disconnect, so connect() can be tried again
         try:
             self.initial_ecdhe_ecdsa()
-        except ClientError:
-            raise
         except Exception as error:
+            self.disconnect()
+            if isinstance(error, ClientError):
+                raise
             raise ClientError(f'Could not set up a secure connection with the server ({error}).') from error
         self.receiver.shared_key = self.shared_key
+        self.receiver.on_disconnect = on_disconnect
+
+    #####################################################################################
+    # CHECKING THE SERVER'S IDENTITY
+    def server_identity(self) -> str:
+        '''Whether the user has confirmed this server's words before. Call after connect().
+        'new': never confirmed for this address. 'known': confirmed, and the server has the same
+        keys. 'changed': confirmed, but the server's keys (and so its words) are different now.'''
+        known: dict = load_settings().get('known_servers', {})
+        saved: object = known.get(format_server_address(self.host, self.port)) if isinstance(known, dict) else None
+        if not isinstance(saved, str):
+            return 'new'
+        return 'known' if compare_digest(saved, self.server_fingerprint.hex()) else 'changed'
+
+    def trust_server(self) -> None:
+        '''Remembers that the user has confirmed this server's words, for this address.'''
+        known: object = load_settings().get('known_servers', {})
+        known = known if isinstance(known, dict) else {}
+        known[format_server_address(self.host, self.port)] = self.server_fingerprint.hex()
+        save_setting('known_servers', known)
+
+    def disconnect(self) -> None:
+        '''Closes the connection to the server without telling anyone, e.g. after connecting failed.'''
+        if self.receiver is not None:
+            self.receiver.stop()
+            self.receiver = None
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        self.forget_server()
+
+    def forget_server(self) -> None:
+        '''Drops what the last handshake set up. The shared key especially: send_data_to_server encrypts
+        with it if it's set, and the next handshake's first message has to go unencrypted.'''
+        self.shared_key = b''
+        self.server_fingerprint = b''
+        self.server_words = []
 
     def close(self) -> None:
         '''Ends every conversation and disconnects from the server.'''
@@ -115,8 +195,14 @@ class Client:
 
     @staticmethod
     def identity_key_path(uid: str) -> str:
-        '''Where the identity keys for uid are kept on this computer.'''
-        return f'IdentityKeys/{uid}_IKs.json'
+        '''Where the identity keys for uid are kept on this computer. Keys saved by older versions
+        of the app, next to the code, are copied here the first time they are needed.'''
+        path: str = os.path.join(identity_keys_dir(), f'{uid}_IKs.json')
+        legacy_path: str = os.path.join(LEGACY_IDENTITY_KEYS_DIR, f'{uid}_IKs.json')
+        if not os.path.exists(path) and os.path.exists(legacy_path):
+            shutil.copyfile(legacy_path, path)  # copied, not moved: the old file is left where it was
+            os.chmod(path, 0o600)
+        return path
 
     #####################################################################################
     # TALKING TO THE SERVER
@@ -190,10 +276,9 @@ class Client:
         if self.is_uid_invalid(uid):
             raise ClientError('The server sent back an invalid unique ID.')
 
-        # Generate and save IK
-        os.makedirs('IdentityKeys', exist_ok=True)
+        # Generate and save IK. They're private keys, so only this user may read the file
         key_dict: dict[str, dict[str, int]] = EllipticCurve.generate_keys_for_all_curves()
-        with open(self.identity_key_path(uid), 'w') as file:
+        with os.fdopen(os.open(self.identity_key_path(uid), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as file:
             json.dump(key_dict, file)
 
         # Salt and hash password, get compressed public keys
@@ -246,15 +331,22 @@ class Client:
 
         # Validate the server's response and unload it into the relevant data
         data_dict: dict = Protocol.decode(self.get_data_from_server(), self.ec, expected='ServerHello')
-        public_iks: tuple[int, int] = data_dict['public_IKs']
+        server_keys: dict[str, bytes] = data_dict['server_keys']  # compressed points, one per curve
+        public_iks: tuple[int, int] = self.ec.decode_point(server_keys[self.curve_name])
         public_eks: tuple[int, int] = data_dict['public_EKs']
         document: bytes = data_dict['document']
         signature: bytes = data_dict['signature']
 
-        # Verify signature
-        is_signature_valid: bool = self.ec.verify(signature, document, public_iks)
+        # Verify the signature, over the document and both ephemeral keys: this client's own (which it
+        # knows is fresh) and the server's (which the shared key is about to be made from)
+        signed_data: bytes = Protocol.server_hello_signed_data(self.ec, document, ephemeral_keys.public, public_eks)
+        is_signature_valid: bool = self.ec.verify(signature, signed_data, public_iks)
         if not is_signature_valid:
             raise ClientError("The server's signature is invalid.")
+
+        # The server has proved it holds these keys, so the words they give identify it
+        self.server_fingerprint = server_fingerprint(server_keys)
+        self.server_words = words_from_fingerprint(self.server_fingerprint)
 
         # Perform Diffie-Hellman and generate shared secret
         dh_output: bytes = self.ec.encode_point(self.ec.multiply(ephemeral_keys.private, public_eks))
@@ -283,8 +375,10 @@ class Client:
 
 if __name__ == '__main__':
     parser: ArgumentParser = ArgumentParser(description='Messaging Application: Client')
-    parser.add_argument('host', help='Interface the server listens at')
-    parser.add_argument('-p', metavar='PORT', type=int, default=6174, help='TCP port (default 6174)')
+    parser.add_argument('host', nargs='?', default='',
+                        help="The server's address. If left out, the app asks for it (remembering the last one)")
+    parser.add_argument('-p', metavar='PORT', type=int, default=DEFAULT_PORT,
+                        help=f'TCP port (default {DEFAULT_PORT})')
     parser.add_argument('-c', metavar='CURVE', type=str, default='P-521', choices=Protocol.SUPPORTED_CURVES,
                         help='Curve Parameter (default P-521)')
     args = parser.parse_args()
@@ -293,6 +387,7 @@ if __name__ == '__main__':
         MessengerApp,  # imported here so the Client class can be used without Textual
     )
 
+    # With no host, host is '' and the app starts by asking for the server's address
     client: Client = Client(args.host, args.p, args.c)
     try:
         MessengerApp(client).run()

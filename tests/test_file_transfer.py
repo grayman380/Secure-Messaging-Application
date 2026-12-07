@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 # Local Imports
 from connections import (
@@ -70,6 +71,10 @@ class TestFileTransfer(unittest.TestCase):
         self.previous_dir = os.getcwd()
         os.chdir(self.folder.name)
         self.addCleanup(os.chdir, self.previous_dir)
+        # Received files go in <data folder>/ReceivedFiles while SECURE_MESSENGER_DATA is set
+        environment = mock.patch.dict(os.environ, {'SECURE_MESSENGER_DATA': self.folder.name})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.shown: list[tuple[str, str]] = []
         self.connection = make_connection(lambda sender, message: self.shown.append((sender, message)))
 
@@ -87,7 +92,8 @@ class TestFileTransfer(unittest.TestCase):
             self.assertEqual(file.read(), contents)
         self.assertIn((SENDER_SYSTEM, "Sent 'photo.jpg'."), self.shown)
         # the peer sees it like any other message from them, not as a notice
-        self.assertIn(('Bob', 'Sent a file: photo.jpg (saved as ReceivedFiles/photo.jpg)'), self.shown)
+        saved_as = os.path.join(self.folder.name, 'ReceivedFiles', 'photo.jpg')
+        self.assertIn(('Bob', f'Sent a file: photo.jpg (saved as {saved_as})'), self.shown)
 
     def test_a_second_file_with_the_same_name_does_not_overwrite_the_first(self):
         for text in (b'first', b'second'):
