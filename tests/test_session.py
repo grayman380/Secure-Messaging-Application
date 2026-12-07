@@ -10,7 +10,7 @@ from unittest import mock
 
 # Local Imports
 from client import SERVER_UID, Client, ClientError
-from connections import Connection, Peer
+from connections import Connection, Peer, SessionError
 from crypto.elliptic_curves import EllipticCurve
 from crypto.server_words import server_words
 from crypto.signal_protocol import DoubleRatchet
@@ -142,6 +142,16 @@ class TestSimultaneousOpen(unittest.TestCase):
         self.assertFalse(connection.try_x3dh_messages())
         connection.remove_prekey_bundles()  # only removes this chat's bundles
         self.assertEqual(len(connection.receiver.msg_queue[SERVER_UID]), 1)
+
+
+class TestPrekeyBundleSignature(unittest.TestCase):
+
+    def test_a_badly_signed_prekey_bundle_is_refused(self):
+        connection = make_connection(LOW_UID, HIGH_UID)
+        connection.EKa = EC.generate_key_pair()
+        bundle = Protocol.decode(prekey_bundle(HIGH_UID), EC)  # signed over the wrong data
+        with self.assertRaisesRegex(SessionError, "aren't signed properly"):
+            Connection.alice_x3dh(connection, bundle)
 
 
 class TestServerHandshake(unittest.TestCase):

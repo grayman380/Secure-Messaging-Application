@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -29,6 +29,7 @@ from textual.screen import ModalScreen, Screen
 from textual.strip import Strip
 from textual.suggester import Suggester
 from textual.theme import Theme
+from textual.widget import Widget
 from textual.widgets import (
     Button,
     Footer,
@@ -48,7 +49,7 @@ from client import (
     parse_host,
     parse_port,
 )
-from connections import SENDER_SYSTEM, SENDER_YOU, Connection, Peer
+from connections import SENDER_SYSTEM, SENDER_YOU, Connection, Peer, SessionError
 from crypto.server_words import load_words
 from paths import load_settings, save_setting
 from protocol import Protocol
@@ -111,6 +112,17 @@ def field(text_box: Input) -> Horizontal:
     return Horizontal(Static('>', classes='prompt'), text_box, classes='field')
 
 
+class OfMessengerApp:
+    '''Mixed into the screens to tell type checkers that self.app is a MessengerApp, so its own
+    attributes (client, connected, logged_in, ...) are known. Textual types self.app as a plain App.
+    Nothing changes when the program runs. (Textual's getters.app(MessengerApp) does the same job,
+    but needs MessengerApp to exist already, and it's defined after the screens.)'''
+
+    if TYPE_CHECKING:
+        @property
+        def app(self) -> 'MessengerApp': ...
+
+
 class TitleBar(Static):
     '''The line along the top: the app's name, then the screen's sub title (if any).'''
 
@@ -132,7 +144,7 @@ class ChatInput(Input):
     The box is just wide enough for its text, so the text sits against the < on its right.'''
 
     def fit_to_text(self) -> None:
-        if self.parent is None:
+        if not isinstance(self.parent, Widget):  # not mounted yet
             return
         available: int = self.parent.content_size.width - 2  # room for the ' <'
         wanted: int = cell_len(self.value or self.placeholder) + 1  # + 1 for the cursor
@@ -235,7 +247,7 @@ def clipboard_command() -> list[str] | None:
 
 #########################################################################################
 # CHOOSING A SERVER
-class ServerScreen(Screen):
+class ServerScreen(OfMessengerApp, Screen):
     '''Asks for the server's address. Shown first when none was given on the command line (as when
     the app is double-clicked), and whenever connecting fails, so the address can be corrected.'''
 
@@ -316,7 +328,7 @@ class ServerScreen(Screen):
         self.query_one('#server-address', Input).focus()
 
 
-class CheckServerScreen(Screen):
+class CheckServerScreen(OfMessengerApp, Screen):
     '''Shows the server's words (see crypto/server_words.py), so the user can check they match the
     ones whoever runs the server gave them. Shown the first time the user connects to a server at
     an address, and as a warning if a server they have used before now has different words.'''
@@ -369,7 +381,7 @@ class CheckServerScreen(Screen):
 
 #########################################################################################
 # LOGGING IN AND REGISTERING
-class LoginScreen(Screen):
+class LoginScreen(OfMessengerApp, Screen):
     '''Log in with an existing unique ID, or register a new one.'''
 
     # Keyboard shortcuts for the tabs (the app doesn't use the mouse)
@@ -516,7 +528,7 @@ class LoginScreen(Screen):
         self.query_one(password_field, Input).focus()
 
 
-class RegisteredScreen(ModalScreen[None]):
+class RegisteredScreen(OfMessengerApp, ModalScreen[None]):
     '''Shows a newly registered user their unique ID.'''
 
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -553,7 +565,7 @@ class RegisteredScreen(ModalScreen[None]):
 
 #########################################################################################
 # HOME
-class HomeScreen(Screen):
+class HomeScreen(OfMessengerApp, Screen):
     '''Shows the user's unique ID and starts chats.'''
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding('ctrl+y', 'copy_uid', 'Copy my ID', priority=True)]
@@ -644,7 +656,7 @@ class HomeScreen(Screen):
 
 #########################################################################################
 # CHAT
-class ChatScreen(Screen):
+class ChatScreen(OfMessengerApp, Screen):
     '''One conversation. The peer's messages are on the left, the user's on the right.'''
 
     # Scrolling is done with the keyboard. In a terminal set to send arrow keys for the scroll
@@ -693,7 +705,7 @@ class ChatScreen(Screen):
     def establish(self) -> None:
         try:
             established: bool = self.connection.establish()
-        except Exception as error:  # noqa: BLE001 - e.g. a bad signature on their prekey bundle; shown to the user
+        except SessionError as error:
             self.app.call_from_thread(self.display, SENDER_SYSTEM, f'Could not start a secure session: {error}')
             return
         if established:

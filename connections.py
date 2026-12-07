@@ -72,6 +72,10 @@ def print_message(sender: str, message: str) -> None:
     print(f'{sender}: {message}')
 
 
+class SessionError(Exception):
+    """Setting up a secure session with a peer failed. The message says why, for the user."""
+
+
 class Peer:
     """Essentially a wrapper for a uid"""
     def __init__(self, uid: str, nickname: str) -> None:
@@ -407,7 +411,7 @@ class Connection:
 
         # Verify signature
         if not self.ec.verify(signature, bob_prekey_bundle['SPK'], ipk_bob):
-            raise Exception('Requested user\'s signature is invalid')
+            raise SessionError("their keys aren't signed properly, so they may not really be theirs")
 
         # Perform the Diffie-Hellman exchanges and combine them
         dh1: bytes = self.ec.encode_point(self.ec.multiply(self.IK.private, spk_bob))
