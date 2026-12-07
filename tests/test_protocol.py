@@ -51,15 +51,15 @@ class TestProtocol(unittest.TestCase):
         self.round_trip('RegisterUID')
         self.round_trip('RegisterPassword', salt=token_bytes(16), hashed_password=token_bytes(64),
                         public_IKs=self.public_iks)
-        self.round_trip('LoginUID', uid='abcdefgh12345678')
+        self.round_trip('LoginUID', uid='maple-orbit-tunnel')
         self.round_trip('LoginPassword', password='correct horse battery staple ✓')
-        self.round_trip('QueryUID', uid='abcdefgh12345678')
+        self.round_trip('QueryUID', uid='maple-orbit-tunnel')
         self.round_trip('SharePrekeyBundle', ec, encoded_SPK=ec.encode_point(keys.public), signature=sig,
                         OPKs=[ec.generate_key_pair().public for _ in range(5)])
-        self.round_trip('EstablishConnection', peer_uid='abcdefgh12345678')
-        self.round_trip('PrekeyBundle', ec, peer_uid='abcdefgh12345678', IPK=ec.encode_point(keys.public),
+        self.round_trip('EstablishConnection', peer_uid='maple-orbit-tunnel')
+        self.round_trip('PrekeyBundle', ec, peer_uid='maple-orbit-tunnel', IPK=ec.encode_point(keys.public),
                         SPK=ec.encode_point(self.other.public), signature=sig, OPK=keys.public)
-        self.round_trip('PrekeyBundle', ec, peer_uid='abcdefgh12345678', IPK=ec.encode_point(keys.public),  # OPK is optional
+        self.round_trip('PrekeyBundle', ec, peer_uid='maple-orbit-tunnel', IPK=ec.encode_point(keys.public),  # OPK is optional
                         SPK=ec.encode_point(self.other.public), signature=sig)
         self.round_trip('X3DHInit', ec, IPKa=keys.public, EPKa=self.other.public,
                         ciphertext=token_bytes(100), OPKb=keys.public)
@@ -72,7 +72,7 @@ class TestProtocol(unittest.TestCase):
                                 client_ephemeral_public=ec.generate_key_pair().public)
 
     def test_envelope_round_trip(self):
-        for uid in ('abcdefgh12345678', Protocol.SERVER_UID):
+        for uid in ('maple-orbit-tunnel', Protocol.SERVER_UID):
             for payload in (b'', b'hello', token_bytes(10_000)):
                 self.assertEqual(Protocol.unpack_envelope(Protocol.pack_envelope(uid, payload)), (uid, payload))
 
@@ -100,12 +100,12 @@ class TestProtocol(unittest.TestCase):
                             if pow(x**3 + self.ec.a*x + self.ec.b, (self.ec.point - 1) // 2, self.ec.point) != 1)
         for bad in (good[:-1], b'\x04' + good[1:], not_on_curve):
             with self.subTest(point=bad), self.assertRaises(ProtocolError):
-                Protocol.decode(self.raw({'cmd': 'PrekeyBundle', 'peer_uid': 'abcdefgh12345678', 'IPK': b64encode(bad).decode(),
+                Protocol.decode(self.raw({'cmd': 'PrekeyBundle', 'peer_uid': 'maple-orbit-tunnel', 'IPK': b64encode(bad).decode(),
                                           'SPK': b64encode(good).decode(),
                                           'signature': b64encode(self.signature).decode()}), self.ec)
 
     def test_schema_violations_rejected(self):
-        uid = 'abcdefgh12345678'
+        uid = 'maple-orbit-tunnel'
         cases = {
             'not an object': [1, 2, 3],
             'no cmd': {'uid': uid},
@@ -149,13 +149,13 @@ class TestProtocol(unittest.TestCase):
 
     def test_malformed_json_rejected(self):
         for data in (b'', b'{', b'\xff\xfe', b'{"cmd": NaN}', b'[' * 100_000,
-                     b'{"cmd": "QueryUID", "uid": "abcdefgh12345678", "uid": "abcdefgh12345678"}',
+                     b'{"cmd": "QueryUID", "uid": "maple-orbit-tunnel", "uid": "maple-orbit-tunnel"}',
                      b' ' * (Protocol.MAX_MESSAGE_SIZE + 1)):
             with self.subTest(data=data[:20]), self.assertRaises(ProtocolError):
                 Protocol.decode(data)
 
     def test_expected_command_enforced(self):
-        data = Protocol.encode('QueryUID', uid='abcdefgh12345678')
+        data = Protocol.encode('QueryUID', uid='maple-orbit-tunnel')
         self.assertEqual(Protocol.decode(data, expected={'QueryUID', 'LoginUID'})['cmd'], 'QueryUID')
         with self.assertRaises(ProtocolError):
             Protocol.decode(data, expected='ServerHello')
@@ -176,11 +176,29 @@ class TestProtocol(unittest.TestCase):
             Protocol.encode('X3DHInit', IPKa=(1, 2, 3), EPKa=self.keys.public, ciphertext=b'')
 
     def test_envelope_rejects_bad_input(self):
-        for data in (b'', b'short', b'ABCDEFGH12345678payload', b'\xff' * 16 + b'payload'):
+        for data in (b'', b'\x00payload',  # no uid
+                     b'\x12maple-orbit',  # shorter than its length says
+                     b'\x12' + b'\xff' * 18,  # not ASCII
+                     b'\x05abcdepayload',  # not three list words
+                     b'abcdefgh12345678payload'):  # the old fixed-length layout
             with self.subTest(data=data), self.assertRaises(ProtocolError):
                 Protocol.unpack_envelope(data)
-        with self.assertRaises(ProtocolError):
-            Protocol.pack_envelope('not a uid', b'payload')
+        for uid in ('not a uid', 'maple-orbit', 'Maple-orbit-tunnel', 'maple orbit tunnel', 'maple-orbit-tunnel-zoo',
+                    'maple-orbit-tunnle', '', 'x' * 100):
+            with self.subTest(uid=uid), self.assertRaises(ProtocolError):
+                Protocol.pack_envelope(uid, b'payload')
+
+    def test_typed_uids_are_tidied_and_explained(self):
+        for typed in ('maple-orbit-tunnel', '  Maple Orbit Tunnel ', 'maple_orbit, tunnel.', 'MAPLE\norbit--tunnel'):
+            with self.subTest(typed=typed):
+                self.assertEqual(Protocol.normalize_uid(typed), 'maple-orbit-tunnel')
+        self.assertEqual(Protocol.uid_problem('maple-orbit-tunnel'), '')
+        self.assertEqual(Protocol.uid_problem(''), 'enter its three words')
+        self.assertIn('has 1 word,', Protocol.uid_problem('maple'))
+        self.assertIn('has 4 words', Protocol.uid_problem('maple-orbit-tunnel-zoo'))
+        self.assertIn("did you mean 'tunnel'", Protocol.uid_problem('maple-orbit-tunnle'))
+        self.assertNotIn('did you mean', Protocol.uid_problem('maple-orbit-qqqq'))
+        self.assertTrue(Protocol.uid_problem(Protocol.SERVER_UID))  # no one can enter the server's uid
 
 
 if __name__ == '__main__':

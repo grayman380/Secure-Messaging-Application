@@ -13,19 +13,17 @@ from hashlib import pbkdf2_hmac
 from json import dump, load
 from os import path
 from secrets import choice, compare_digest, token_bytes
-from string import ascii_lowercase, digits
 from subprocess import PIPE, Popen
 from threading import Thread
 
 # Local Imports
 from crypto.aes import aes_decrypt, aes_encrypt
 from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
-from crypto.server_words import server_words
+from crypto.server_words import load_words, server_words
 from protocol import Protocol, ProtocolError
 
 # Global Variables
-CHARACTER_SET: set[str] = set(ascii_lowercase + digits)
-SERVER_UID: str = '0'*16
+SERVER_UID: str = Protocol.SERVER_UID
 SERVER_KEYS_PATH: str = './backend/ServerKeys.json'
 RECV_BUFFER_SIZE: int = 64 * 1024
 MAX_FRAME_SIZE: int = 1024 * 1024 * 101  # the client caps sends at 100 MB, plus some headroom
@@ -410,8 +408,8 @@ class Server(Thread):
 
     def generate_unused_uid(self) -> str:
         '''Randomly generates a new uid that hasn't be registered before.'''
-        def generate_random_uid() -> str:
-            return ''.join(choice(list(CHARACTER_SET)) for _ in range(16))
+        def generate_random_uid() -> str:  # e.g. 'maple-orbit-tunnel': see Protocol.UID_WORD_COUNT
+            return Protocol.UID_SEPARATOR.join(choice(load_words()) for _ in range(Protocol.UID_WORD_COUNT))
 
         def is_uid_available(uid):
             with self.conn:

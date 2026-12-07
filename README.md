@@ -1,6 +1,6 @@
 # Secure Messaging Application
 ## Introduction
-This pure-python application allows for two people to communicate securely using the latest innovations in cryptography. It is designed for full anonymity, and not necessarily user experience. The idea is that any two people can chat from across the world, or across the room, as long as they know the other person's randomly generated unique ID. It does not require any modules outside the standard library.
+This pure-python application allows for two people to communicate securely using the latest innovations in cryptography. It is designed for full anonymity, and not necessarily user experience. The idea is that any two people can chat from across the world, or across the room, as long as they know the other person's randomly generated unique ID: three words, like `maple-orbit-tunnel`. It does not require any modules outside the standard library.
 
 ## How it works
 ### General Outline

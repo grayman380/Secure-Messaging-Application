@@ -21,7 +21,6 @@ from argparse import ArgumentParser
 from collections.abc import Callable
 from hashlib import pbkdf2_hmac
 from secrets import compare_digest, token_bytes
-from string import ascii_lowercase, digits
 
 # Local Imports
 from connections import Connection, Peer
@@ -34,8 +33,7 @@ from protocol import Protocol
 from receiver import Receiver
 
 # Global Variables
-CHARACTER_SET: set[str] = set(ascii_lowercase + digits)
-SERVER_UID: str = '0'*16
+SERVER_UID: str = Protocol.SERVER_UID
 NO_OF_OKs: int = 20
 SERVER_RESPONSE_TIMEOUT: float = 30.0  # seconds to wait for the server to answer a request
 CONNECT_TIMEOUT: float = 10.0
@@ -178,15 +176,10 @@ class Client:
             self.sock.close()
 
     def is_uid_invalid(self, uid: str) -> str:
-        '''Checks if the given string uid is valid. Returns an empty string if it
-        is, and an error message if it isn't'''
-        if len(uid) != 16:
-            to_return: str = str(abs(len(uid) - 16)) + ' character(s) too '
-            return to_return + 'short' if len(uid) < 16 else to_return + 'long'
-
-        invalid_chars: list[str] = [char for char in uid if char not in CHARACTER_SET]
-        if invalid_chars:
-            return "'" + "' '".join(invalid_chars) + "' are not valid"
+        '''Checks a unique ID, in the form Protocol.normalize_uid gives. Returns an empty string if
+        it's valid, and what's wrong with it if it isn't.'''
+        if error := Protocol.uid_problem(uid):
+            return error
 
         if self.uid and self.uid == uid:  # check to see if you're requesting your own uid
             return 'Cannot enter your own unique ID'
@@ -249,6 +242,7 @@ class Client:
     # ACCOUNT METHODS
     def login(self, uid: str, password: str) -> None:
         '''Logs in as uid. Raises ClientError if that isn't possible.'''
+        uid = Protocol.normalize_uid(uid)
         if error := self.is_uid_invalid(uid):
             raise ClientError(f'That unique ID is invalid: {error}.')
         if not os.path.exists(self.identity_key_path(uid)):

@@ -56,7 +56,7 @@ def make_connection(display) -> Connection:
     '''A Connection with just enough set up to send and receive files: send_data is replaced,
     so nothing is encrypted or sent anywhere.'''
     connection = Connection.__new__(Connection)
-    connection.peer = Peer('b' * 16, 'Bob')
+    connection.peer = Peer('river-stone-violin', 'Bob')
     connection.display = display
     connection.sent = []
     connection.send_data = connection.sent.append

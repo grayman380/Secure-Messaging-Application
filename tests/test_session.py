@@ -18,7 +18,7 @@ from protocol import Protocol
 from receiver import Receiver
 
 EC = EllipticCurve('P-256')
-LOW_UID, HIGH_UID = 'a' * 16, 'b' * 16
+LOW_UID, HIGH_UID = 'apple-river-stone', 'cherry-window-violin'  # LOW_UID < HIGH_UID
 
 
 def prekey_bundle(peer_uid: str) -> bytes:
@@ -138,7 +138,7 @@ class TestSimultaneousOpen(unittest.TestCase):
     def test_a_prekey_bundle_for_a_different_chat_is_ignored(self):
         connection = make_connection(LOW_UID, HIGH_UID)
         self.patch_roles(connection)
-        connection.receiver.msg_queue[SERVER_UID].append(prekey_bundle('c' * 16))
+        connection.receiver.msg_queue[SERVER_UID].append(prekey_bundle('garden-castle-ocean'))
         self.assertFalse(connection.try_x3dh_messages())
         connection.remove_prekey_bundles()  # only removes this chat's bundles
         self.assertEqual(len(connection.receiver.msg_queue[SERVER_UID]), 1)

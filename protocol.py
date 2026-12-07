@@ -16,8 +16,8 @@ Wire formats:
   - Control messages: UTF-8 JSON objects with a 'cmd' field. bytes values are
     base64 strings and point coordinates are lowercase hex strings (so clients
     in other languages never have to parse integers larger than 2**53).
-  - Envelope: the outer (uid, payload) pair is a fixed binary layout,
-    16 ASCII bytes of uid followed by the raw payload. Payloads can be up to
+  - Envelope: the outer (uid, payload) pair is a small binary layout: one
+    byte giving the uid's length, the uid in ASCII, then the raw payload. Payloads can be up to
     100 MB of ciphertext, so base64-ing them inside JSON would waste a third
     more space for no benefit.
 '''
@@ -29,10 +29,10 @@ from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
 from dataclasses import dataclass
 from functools import cache
-from string import ascii_lowercase, digits
 
 # Local Imports
 from crypto.elliptic_curves import EllipticCurve
+from crypto.server_words import load_words, word_set
 
 
 class ProtocolError(ValueError):
@@ -45,7 +45,7 @@ class Field:
 
     kind is one of:
         'str'               a string of at most max_len characters
-        'uid'               a 16 character unique ID (lowercase letters and digits)
+        'uid'               a user's unique ID: three list words joined by hyphens
         'curve'             the name of a supported curve
         'bytes'             raw bytes (base64 on the wire), length or max_len enforced
         'signature'         an ECDSA signature: exactly ec.signature_size bytes
@@ -72,9 +72,13 @@ class Protocol:
         uid, payload = Protocol.unpack_envelope(data)
     '''
 
-    UID_LENGTH: int = 16
-    UID_CHARACTERS: frozenset[str] = frozenset(ascii_lowercase + digits)
-    SERVER_UID: str = '0' * UID_LENGTH
+    # A user's unique ID is UID_WORD_COUNT random words from the word list (crypto/wordlist.txt), joined
+    # by hyphens, e.g. 'maple-orbit-tunnel': 2048 ** 3, about 8.6 billion, so they can't be found by
+    # trying them all. The server's uid is a single word that isn't on the list, so no user can have it
+    UID_WORD_COUNT: int = 3
+    UID_SEPARATOR: str = '-'
+    SERVER_UID: str = 'server'
+    MAX_UID_LENGTH: int = 64  # longest uid an envelope may carry; real ones are at most 26 characters
     SUPPORTED_CURVES: tuple[str, ...] = ('P-224', 'P-256', 'P-384', 'P-521')
 
     MAX_MESSAGE_SIZE: int = 64 * 1024  # control messages are small; refuse anything bigger before parsing
@@ -232,19 +236,54 @@ class Protocol:
         cls._validate_uid('uid', uid, allow_server=True)
         if not isinstance(payload, (bytes, bytearray)):
             raise ProtocolError('Envelope payload must be bytes')
-        return uid.encode('ascii') + bytes(payload)
+        encoded_uid: bytes = uid.encode('ascii')
+        return len(encoded_uid).to_bytes(1, 'big') + encoded_uid + bytes(payload)
 
     @classmethod
     def unpack_envelope(cls, data: bytes) -> tuple[str, bytes]:
         '''Splits envelope bytes into (uid, payload), validating the uid.'''
-        if not isinstance(data, (bytes, bytearray)) or len(data) < cls.UID_LENGTH:
+        if not isinstance(data, (bytes, bytearray)) or len(data) < 1:
             raise ProtocolError('Envelope too short')
+        uid_length: int = data[0]
+        if not 1 <= uid_length <= cls.MAX_UID_LENGTH or len(data) < 1 + uid_length:
+            raise ProtocolError('Envelope uid has an invalid length')
         try:
-            uid: str = bytes(data[:cls.UID_LENGTH]).decode('ascii')
+            uid: str = bytes(data[1:1 + uid_length]).decode('ascii')
         except UnicodeDecodeError as error:
             raise ProtocolError('Envelope uid is not ASCII') from error
         cls._validate_uid('uid', uid, allow_server=True)
-        return uid, bytes(data[cls.UID_LENGTH:])
+        return uid, bytes(data[1 + uid_length:])
+
+    #####################################################################################
+    # UNIQUE IDS
+    @classmethod
+    def is_user_uid(cls, uid: str) -> bool:
+        '''Whether uid is a user's unique ID, exactly as it's sent: UID_WORD_COUNT list words in lowercase,
+        joined by UID_SEPARATOR.'''
+        words: list[str] = uid.split(cls.UID_SEPARATOR)
+        return len(words) == cls.UID_WORD_COUNT and all(word in word_set() for word in words)
+
+    @classmethod
+    def normalize_uid(cls, text: str) -> str:
+        '''A unique ID as people might type or paste it ('Maple Orbit Tunnel', 'maple_orbit-tunnel.')
+        in the form it's sent in ('maple-orbit-tunnel'). The result still has to be checked.'''
+        return cls.UID_SEPARATOR.join(re.findall(r'[a-z]+', text.lower()))
+
+    @classmethod
+    def uid_problem(cls, uid: str) -> str:
+        '''What's wrong with a (normalized) unique ID, in words for the user, or '' if nothing is.'''
+        words: list[str] = [word for word in uid.split(cls.UID_SEPARATOR) if word]
+        if not words:
+            return 'enter its three words'
+        if len(words) != cls.UID_WORD_COUNT:
+            return f"it has {len(words)} word{'s' if len(words) != 1 else ''}, but unique IDs have three"
+        for word in words:
+            if word not in word_set():
+                # No two words on the list start with the same four letters, so those usually find the one meant
+                meant: list[str] = [listed for listed in load_words() if len(word) >= 4 and listed[:4] == word[:4]]
+                hint: str = f" (did you mean '{meant[0]}'?)" if meant else ''
+                return f"'{word}' isn't one of the words unique IDs are made from{hint}"
+        return ''
 
     #####################################################################################
     # SCHEMA HELPERS
@@ -380,11 +419,15 @@ class Protocol:
 
     @classmethod
     def _validate_uid(cls, name: str, value, allow_server: bool) -> str:
-        if (not isinstance(value, str) or len(value) != cls.UID_LENGTH
-                or not set(value) <= cls.UID_CHARACTERS):
-            raise ProtocolError(f"'{name}' must be {cls.UID_LENGTH} lowercase letters or digits")
-        if not allow_server and value == cls.SERVER_UID:
-            raise ProtocolError(f"'{name}' cannot be the server's uid")
+        if not isinstance(value, str):
+            raise ProtocolError(f"'{name}' must be a string")
+        if value == cls.SERVER_UID:
+            if not allow_server:
+                raise ProtocolError(f"'{name}' cannot be the server's uid")
+            return value
+        if not cls.is_user_uid(value):
+            raise ProtocolError(f"'{name}' must be {cls.UID_WORD_COUNT} words from the word list, "
+                                f"joined by '{cls.UID_SEPARATOR}'")
         return value
 
     @classmethod

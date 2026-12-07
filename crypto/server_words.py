@@ -17,6 +17,8 @@ server has the same words whichever curve a client uses.
 WORD_COUNT words of 11 bits each give 66 bits: to get a server with someone else's words, an
 attacker would have to generate around 2^66 keys.
 
+The same list makes up users' unique IDs (see Protocol.UID_WORD_COUNT).
+
 The word list is the BIP-39 English list (MIT licensed, from https://github.com/bitcoin/bips):
 2048 common words, whose first four letters are all different. It must never change, or every
 server's words would change with it, so its checksum is checked when it's loaded.'''
@@ -44,6 +46,12 @@ def load_words() -> tuple[str, ...]:
     words: tuple[str, ...] = tuple(data.decode('ascii').split())
     assert len(words) == 2 ** BITS_PER_WORD
     return words
+
+
+@cache
+def word_set() -> frozenset[str]:
+    '''The words, for quick lookups.'''
+    return frozenset(load_words())
 
 
 def server_fingerprint(public_keys: dict[str, bytes]) -> bytes:

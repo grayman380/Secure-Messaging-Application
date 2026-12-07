@@ -87,24 +87,24 @@ class TestIdentityKeys(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def test_keys_live_in_the_data_folder(self):
-        self.assertEqual(Client.identity_key_path('a' * 16),
-                         os.path.join(self.data.name, 'IdentityKeys', 'a' * 16 + '_IKs.json'))
+        self.assertEqual(Client.identity_key_path('apple-river-stone'),
+                         os.path.join(self.data.name, 'IdentityKeys', 'apple-river-stone' + '_IKs.json'))
 
     def test_keys_from_the_old_folder_are_copied_not_moved(self):
-        old: str = os.path.join(self.legacy.name, 'b' * 16 + '_IKs.json')
+        old: str = os.path.join(self.legacy.name, 'cherry-window-violin' + '_IKs.json')
         with open(old, 'w') as file:
             json.dump({'keys': 1}, file)
-        new: str = Client.identity_key_path('b' * 16)
+        new: str = Client.identity_key_path('cherry-window-violin')
         with open(new) as file:
             self.assertEqual(json.load(file), {'keys': 1})
         self.assertTrue(os.path.exists(old))
 
     @unittest.skipIf(sys.platform == 'win32', 'Unix permissions')
     def test_only_this_user_can_read_the_keys(self):
-        old: str = os.path.join(self.legacy.name, 'c' * 16 + '_IKs.json')
+        old: str = os.path.join(self.legacy.name, 'garden-castle-ocean' + '_IKs.json')
         with open(old, 'w') as file:
             file.write('{}')
-        new: str = Client.identity_key_path('c' * 16)
+        new: str = Client.identity_key_path('garden-castle-ocean')
         self.assertEqual(stat.S_IMODE(os.stat(new).st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(new)).st_mode), 0o700)
 

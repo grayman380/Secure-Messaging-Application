@@ -25,7 +25,7 @@ from protocol import Protocol, ProtocolError
 from receiver import Receiver
 
 # Global Variables
-SERVER_UID: str = '0'*16
+SERVER_UID: str = Protocol.SERVER_UID
 MAX_SEND_SIZE: int = 1024 * 1024 * 100  # 100 MB
 FILE_COMMAND: str = '<FILE>'
 FILENAME_START, FILENAME_END = b'<STARTFILENAME>', b'<ENDFILENAME>'

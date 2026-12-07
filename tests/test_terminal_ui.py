@@ -28,8 +28,8 @@ from terminal_ui import (
     sanitise,
 )
 
-UID = 'aaaaaaaaaaaaaaaa'
-PEER_UID = 'bbbbbbbbbbbbbbbb'
+UID = 'apple-river-stone'
+PEER_UID = 'cherry-window-violin'
 
 
 class FakeConnection:
@@ -276,10 +276,22 @@ class TestLoginScreen(unittest.IsolatedAsyncioTestCase):
     async def test_uid_field_only_accepts_valid_characters(self):
         app = MessengerApp(FakeClient())
         async with app.run_test() as pilot:
-            await type_into(pilot, '#login-uid', 'AB-c!d')
-            self.assertEqual(app.screen.query_one('#login-uid', Input).value, 'cd')
-            await type_into(pilot, '#login-uid', 'x' * 30)
-            self.assertEqual(len(app.screen.query_one('#login-uid', Input).value), 16)
+            await type_into(pilot, '#login-uid', 'Ab-c!d 1')  # letters, hyphens and spaces only
+            self.assertEqual(app.screen.query_one('#login-uid', Input).value, 'Ab-cd ')
+            await type_into(pilot, '#login-uid', 'x' * 50)
+            self.assertEqual(len(app.screen.query_one('#login-uid', Input).value), 40)
+
+    async def test_uid_words_are_completed_from_the_list(self):
+        app = MessengerApp(FakeClient())
+        async with app.run_test() as pilot:
+            field = app.screen.query_one('#login-uid', Input)
+            await type_into(pilot, '#login-uid', 'apple rive')  # four letters always pick out one word
+            await wait_until(pilot, lambda: field._suggestion == 'apple river')
+            await pilot.press('right')  # accepts it
+            self.assertEqual(field.value, 'apple river')
+            await type_into(pilot, '#login-uid', 'zqx')
+            await pilot.pause()
+            self.assertEqual(field._suggestion, '')  # nothing on the list starts that way
 
     async def test_pasting_a_uid_tidies_it_up(self):
         app = MessengerApp(FakeClient())
@@ -291,22 +303,25 @@ class TestLoginScreen(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 return field.value
 
-            self.assertEqual(await paste(f'  {UID.upper()}\n'), UID)  # spaces, newline and capitals
+            self.assertEqual(await paste('  APPLE RIVER\nSTONE \n'), UID)  # spaces, newlines and capitals
             field.value = 'abc'
             self.assertEqual(await paste(f'Your unique ID: {PEER_UID}'), PEER_UID)  # replaces what was there
             field.value = ''
-            self.assertEqual(await paste('ab cd'), 'abcd')  # part of an ID is inserted as usual
-            self.assertEqual(await paste('!!'), 'abcd')  # invalid text is still rejected
+            self.assertEqual(await paste('apple, river'), 'apple-river')  # part of an ID is inserted as usual
+            self.assertEqual(await paste('!!'), 'apple-river')  # text with no letters is ignored
 
     async def test_invalid_uid_and_empty_password_are_caught_before_sending(self):
         client = FakeClient()
         app = MessengerApp(client)
         async with app.run_test() as pilot:
             await wait_until(pilot, client.connected.is_set)
-            await type_into(pilot, '#login-uid', 'short')
+            await type_into(pilot, '#login-uid', 'apple river')
             await pilot.press('enter', 'enter')
-            self.assertIn('11 character(s) too short', message(app))
-            await type_into(pilot, '#login-uid', 'a' * 16)  # focusing selects the old text, so this replaces it
+            self.assertIn('it has 2 words, but unique IDs have three', message(app))
+            await type_into(pilot, '#login-uid', 'apple river tunnle')  # focusing selects the old text, so this replaces it
+            await pilot.press('enter', 'enter')
+            self.assertIn("'tunnle' isn't one of the words unique IDs are made from (did you mean 'tunnel'?)", message(app))
+            await type_into(pilot, '#login-uid', 'Apple River Stone')
             await pilot.press('enter', 'enter')
             self.assertIn('Enter your password', message(app))
             self.assertEqual(client.calls, [])
@@ -400,7 +415,7 @@ class TestHomeAndChat(unittest.IsolatedAsyncioTestCase):
             await pilot.press('enter', 'enter')
             self.assertIn('own unique ID', message(app))
             app.screen.query_one('#peer-uid', Input).value = ''
-            await type_into(pilot, '#peer-uid', 'c' * 16)
+            await type_into(pilot, '#peer-uid', 'garden castle ocean')
             await pilot.press('enter', 'enter')
             await wait_until(pilot, lambda: "aren't online" in message(app))
             self.assertIsInstance(app.screen, HomeScreen)

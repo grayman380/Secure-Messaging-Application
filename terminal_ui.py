@@ -27,6 +27,7 @@ from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.strip import Strip
+from textual.suggester import Suggester
 from textual.theme import Theme
 from textual.widgets import (
     Button,
@@ -48,13 +49,14 @@ from client import (
     parse_port,
 )
 from connections import SENDER_SYSTEM, SENDER_YOU, Connection, Peer
+from crypto.server_words import load_words
 from paths import load_settings, save_setting
+from protocol import Protocol
 
 # Global Variables
 USER, PEER, SYSTEM = 'user', 'peer', 'system'  # kinds of message, which decide how they are drawn
-UID_CHARACTERS: str = r'[a-z0-9]*'
-UID_LENGTH: int = 16
-WHOLE_UID = re.compile(r'(?<![a-z0-9])[a-z0-9]{16}(?![a-z0-9])')  # a complete unique ID within other text
+UID_CHARACTERS: str = r'[A-Za-z \-]*'  # words, with spaces or hyphens between them
+UID_MAX_LENGTH: int = 40  # room for the longest ID (26 characters) typed with extra spaces
 MAX_NICKNAME_LENGTH: int = 32
 CONNECTION_CHECK_INTERVAL: float = 0.25  # seconds between checks for the peer having left
 
@@ -160,21 +162,50 @@ class ChatInput(Input):
         return strip.extend_cell_length(width).apply_style(self.rich_style)
 
 
+def find_uid(text: str) -> str:
+    '''The first complete unique ID in some text (like 'Your unique ID: maple-orbit-tunnel'), or ''.'''
+    words: list[str] = re.findall(r'[a-z]+', text.lower())
+    for start in range(len(words) - Protocol.UID_WORD_COUNT + 1):
+        uid: str = Protocol.UID_SEPARATOR.join(words[start:start + Protocol.UID_WORD_COUNT])
+        if Protocol.is_user_uid(uid):
+            return uid
+    return ''
+
+
+class WordSuggester(Suggester):
+    '''Completes the word being typed from the word list unique IDs are made from. Right arrow (or
+    End) accepts it. No two words on the list share their first four letters, so after four letters
+    the suggestion is always the word meant, if it's on the list at all.'''
+
+    def __init__(self) -> None:
+        super().__init__(use_cache=True, case_sensitive=False)
+
+    async def get_suggestion(self, value: str) -> str | None:
+        if not (match := re.search(r'[a-z]+$', value)):
+            return None
+        typed: str = match[0]
+        for word in load_words():  # in alphabetical order, so the first match is the shortest completion
+            if word.startswith(typed) and word != typed:
+                return value + word[len(typed):]
+        return None
+
+
 class UIDInput(Input):
-    '''A text box for a unique ID. Only accepts the characters a unique ID can contain, and
-    tidies up pasted text first, so that stray spaces, newlines or capitals don't get the whole
-    paste rejected.'''
+    '''A text box for a unique ID: three words, with spaces or hyphens between them. Only accepts the
+    characters an ID can be typed with, completes words from the list as they're typed, and tidies up
+    pasted text, so that stray punctuation, newlines or capitals don't get the whole paste rejected.
+    Read it with Protocol.normalize_uid(value).'''
 
     def __init__(self, **kwargs) -> None:
-        super().__init__(placeholder='16 lowercase letters or digits', restrict=UID_CHARACTERS,
-                         max_length=UID_LENGTH, **kwargs)
+        super().__init__(placeholder='three words, like maple orbit tunnel', restrict=UID_CHARACTERS,
+                         max_length=UID_MAX_LENGTH, suggester=WordSuggester(), **kwargs)
 
     def _on_paste(self, event: events.Paste) -> None:
         event.prevent_default()  # replaces Input's own paste handling
         event.stop()
-        text: str = re.sub(r'\s', '', event.text).lower()
-        if match := WHOLE_UID.search(event.text.lower()):
-            self.value = match[0]  # a complete ID replaces whatever was typed already
+        text: str = re.sub(r'[^a-z]+', Protocol.UID_SEPARATOR, event.text.lower()).strip(Protocol.UID_SEPARATOR)
+        if uid := find_uid(event.text):
+            self.value = uid  # a complete ID replaces whatever was typed already
             self.cursor_position = len(self.value)
         elif text:
             selection = self.selection
@@ -415,7 +446,7 @@ class LoginScreen(Screen):
     def submit_login(self) -> None:
         if not self.app.connected:
             return
-        uid: str = self.query_one('#login-uid', Input).value.strip()
+        uid: str = Protocol.normalize_uid(self.query_one('#login-uid', Input).value)
         password: str = self.query_one('#login-password', Input).value
 
         if error := self.app.client.is_uid_invalid(uid):
@@ -574,7 +605,7 @@ class HomeScreen(Screen):
     @on(Input.Submitted, '#nickname')
     @on(Button.Pressed, '#start')
     def submit(self) -> None:
-        peer_uid: str = self.query_one('#peer-uid', Input).value.strip()
+        peer_uid: str = Protocol.normalize_uid(self.query_one('#peer-uid', Input).value)
         nickname: str = self.query_one('#nickname', Input).value.strip()
 
         if error := self.app.client.is_uid_invalid(peer_uid):
