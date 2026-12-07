@@ -32,6 +32,8 @@ MAX_FRAME_SIZE: int = 1024 * 1024 * 101  # the client caps sends at 100 MB, plus
 PRE_LOGIN_COMMANDS: set[str] = {'RegisterUID', 'RegisterPassword', 'LoginUID', 'LoginPassword'}
 LOGGED_IN_COMMANDS: set[str] = {'QueryUID', 'SharePrekeyBundle', 'EstablishConnection'}
 
+SERVER_PRINTOUT_NAME = '     SERVER     '
+
 
 def refresh_server_keys():
     '''Generates new elliptic curve keys for each curve size and saves them. This changes the
@@ -48,6 +50,9 @@ def load_public_keys() -> dict[str, bytes]:
     with open(SERVER_KEYS_PATH, 'r') as file:
         key_dict: dict[str, dict[str, int]] = load(file)
     return {name: keys['CompressedPublic'].to_bytes(EllipticCurve(name).cpwps, 'big') for name, keys in key_dict.items()}
+
+def bold(text: str) -> str:
+    return f'\033[1m{text}\033[22m'
 
 
 class ServerSocket(Thread):
@@ -184,7 +189,7 @@ class ServerSocket(Thread):
         # Print the data received
         printed_sender: str = self.uid if self.uid else self.sockname
         to_print: bytes = data[:30] + b'...' if len(data) > 30 else data
-        print(f'{printed_sender} -> _____SERVER_____: {to_print}')
+        print(f'{printed_sender} -> {SERVER_PRINTOUT_NAME}: {to_print}')
 
         # Only accept the commands that make sense at this stage of the session
         if not self.shared_key:
@@ -228,7 +233,7 @@ class ServerSocket(Thread):
     def send_data(self, data: bytes, sender: str = SERVER_UID) -> None:
         '''Sends some data to the socket (user). The sender is also noted.
         The default is 16 zeroes, indicating the server is sending the message'''
-        printed_sender: str = '_____SERVER_____' if sender == SERVER_UID else sender
+        printed_sender: str = SERVER_PRINTOUT_NAME if sender == SERVER_UID else sender
         printed_receiver: str = self.uid if self.uid else self.sockname
         to_print: bytes = data[:32] + b'...' if len(data) > 32 else data
         print(f'{printed_sender} -> {printed_receiver}: {to_print}')
@@ -440,15 +445,16 @@ class Server(Thread):
         while self.running:
             # Accepting new connection
             sc, sockname = self.sock.accept()
-            print(f'\nAccepting new connection from {sockname}')
+            sockname_str = bold(f'{sockname[0]}:{sockname[1]}')
+            print(f'\nAccepting new connection from {sockname_str}')
 
             # Add to the active connections before starting, so a client that is dropped
             # straight away (e.g. for a malformed first message) can be removed again.
             # Use sockname rather than sc.getpeername(), which fails once the socket is closed.
-            server_socket: ServerSocket = ServerSocket(sc, sockname, self)  # Create a new thread
+            server_socket: ServerSocket = ServerSocket(sc, sockname_str, self)  # Create a new thread
             self.connections.append(server_socket)
             server_socket.start()  # Start new thread
-            print(f'Ready to receive message from {sockname}')
+            print(f'Ready to receive message from {bold(sockname_str)}')
 
 
 def exit(server: Server):

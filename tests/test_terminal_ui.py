@@ -355,6 +355,33 @@ class TestLoginScreen(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app.screen.query_one(TabbedContent).active, 'login-tab')
             self.assertEqual(app.focused.id, 'login-uid')
 
+    async def test_arrow_keys_reach_the_tabs(self):
+        client = FakeClient()
+        app = MessengerApp(client)
+        async with app.run_test() as pilot:
+            await wait_until(pilot, client.connected.is_set)
+            tabs = app.screen.query_one(TabbedContent)
+
+            def current_tab_highlighted() -> bool:
+                return app.screen.query_one('Tabs Tab.-active').styles.background.a > 0
+
+            self.assertFalse(current_tab_highlighted())
+            await pilot.press('up')
+            self.assertTrue(current_tab_highlighted())  # shows the tabs have focus, like a focused button
+            await pilot.press('right')  # from the ID box: up to the tabs, right to Register
+            self.assertEqual(tabs.active, 'register-tab')
+            await pilot.press('down')  # into the register form
+            self.assertEqual(app.focused.id, 'register-password')
+            await pilot.press('down')
+            self.assertEqual(app.focused.id, 'register-confirm')
+            await pilot.press('up', 'up', 'left')  # back up to the tabs, left to Log in
+            self.assertEqual(tabs.active, 'login-tab')
+            await pilot.press('down', 'down')
+            self.assertEqual(app.focused.id, 'login-password')
+            await type_into(pilot, '#login-uid', 'apple')
+            await pilot.press('left', 'right')  # left and right still move the cursor in a box with text
+            self.assertEqual(tabs.active, 'login-tab')
+
     def test_runs_without_the_mouse(self):
         app = MessengerApp(FakeClient())
         with mock.patch('textual.app.App.run') as run:

@@ -384,10 +384,13 @@ class CheckServerScreen(OfMessengerApp, Screen):
 class LoginScreen(OfMessengerApp, Screen):
     '''Log in with an existing unique ID, or register a new one.'''
 
-    # Keyboard shortcuts for the tabs (the app doesn't use the mouse)
+    # Keyboard shortcuts for the tabs (the app doesn't use the mouse). Up and down also move between
+    # the rows of the form, tabs included: from the first box, up then right switches to Register
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding('ctrl+l', "show_tab('login-tab')", 'Log in', priority=True),
         Binding('ctrl+r', "show_tab('register-tab')", 'Register', priority=True),
+        Binding('up', 'app.focus_previous', show=False),
+        Binding('down', 'app.focus_next', show=False),
     ]
 
     def compose(self) -> ComposeResult:
@@ -402,6 +405,7 @@ class LoginScreen(OfMessengerApp, Screen):
                     yield Label('Password')
                     yield field(Input(password=True, id='login-password'))
                     yield button('Log in', id='login-button', disabled=True)
+                    yield Static('New here? Press ctrl+r (or ↑ then →) to register.', classes='hint')
                 with TabPane('Register', id='register-tab'):
                     yield Static('A unique ID will be generated for you. Share it with the people you want '
                                  'to talk to.', classes='hint')
@@ -410,6 +414,7 @@ class LoginScreen(OfMessengerApp, Screen):
                     yield Label('Confirm password')
                     yield field(Input(password=True, id='register-confirm'))
                     yield button('Register', id='register-button', disabled=True)
+                    yield Static('Already registered? Press ctrl+l (or ↑ then ←) to log in.', classes='hint')
         yield Footer()
 
     def on_mount(self) -> None:
@@ -956,12 +961,18 @@ class MessengerApp(App):
     }
     Tab {
         color: $secondary;
-        padding: 0 2 0 0;
+        padding: 0;
+        margin-right: 2;  /* margin, not padding, so a highlight covers only the name */
     }
     Tab.-active, Tabs:focus .-active {
         color: $accent;
         background: transparent;
         text-style: bold underline;
+    }
+    Tabs:focus Tab.-active {  /* while the tabs have focus, the current one is highlighted like a focused button */
+        color: $background;
+        background: $primary;
+        text-style: bold;
     }
 
     /* Chat: their messages on the left after a >, yours on the right before a < */
