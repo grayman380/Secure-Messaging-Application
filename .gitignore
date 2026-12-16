@@ -131,6 +131,7 @@ dmypy.json
 .pyre/
 
 .DS_Store
+crypto/.DS_Store
 
 # My stuff
 database.db

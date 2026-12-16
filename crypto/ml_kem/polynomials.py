@@ -180,7 +180,7 @@ class NttPolynomial(_Polynomial):
     
             length *= 2
     
-        return Polynomial([f_i * 3303 % Q for f_i in f])
+        return Polynomial(f_i * 3303 % Q for f_i in f)
 
 
 class Vector:
