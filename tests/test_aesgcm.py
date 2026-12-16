@@ -5,6 +5,7 @@ import unittest
 
 # Local Imports
 from crypto.aes.aes import (
+    InvalidKeyLength,
     InvalidTag,
     aes_decrypt,
     aes_encrypt,
@@ -275,10 +276,10 @@ class TestErrors(unittest.TestCase):
             with self.subTest(name), self.assertRaises(InvalidTag):
                 aes_decrypt(data, decrypt_key, aad=aad)
 
-    def test_invalid_key_sizes_raise_value_error(self):
-        with self.assertRaises(ValueError):
+    def test_invalid_key_sizes_raise_invalid_key_length_error(self):
+        with self.assertRaises(InvalidKeyLength):
             aes_encrypt(b'hello', bytes(20))
-        with self.assertRaises(ValueError):
+        with self.assertRaises(InvalidKeyLength):
             generate_new_aes_key(100)
 
 

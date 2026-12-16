@@ -496,14 +496,14 @@ void generateTag(unsigned char *tag, unsigned char J0[BLOCK_SIZE], unsigned char
 
 
 EXPORT void aesGCMEncrypt(
-    unsigned char *key,
-    unsigned char *plaintext,
-    unsigned char *aad,
-    unsigned char *iv,
-    int keySize,
-    long plaintextLen,
-    int aadLen,
-    int ivLen,
+    const unsigned char *key,
+    const unsigned char *plaintext,
+    const unsigned char *aad,
+    const unsigned char *iv,
+    const int keySize,
+    const long plaintextLen,
+    const int aadLen,
+    const int ivLen,
     unsigned char *ciphertext,
     unsigned char *tag) {
 
