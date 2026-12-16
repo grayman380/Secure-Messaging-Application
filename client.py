@@ -24,7 +24,7 @@ from secrets import compare_digest, token_bytes
 
 # Local Imports
 from connections import Connection, Peer
-from crypto.aes import aes_encrypt
+from crypto.aes.aes import aes_encrypt
 from crypto.ec.elliptic_curves import EllipticCurve, EllipticCurveKeys, Point
 from crypto.helpful_functions import int_to_bytes
 from crypto.server_words import server_fingerprint, words_from_fingerprint

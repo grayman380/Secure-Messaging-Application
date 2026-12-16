@@ -11,7 +11,7 @@ from socket import socket
 from threading import Condition, Thread
 
 # Local Imports
-from crypto.aes import aes_decrypt
+from crypto.aes.aes import aes_decrypt
 from protocol import Protocol
 
 # Global Variables

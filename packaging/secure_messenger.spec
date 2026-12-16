@@ -30,7 +30,7 @@ analysis = Analysis(  # noqa: F821 - Analysis, PYZ, EXE and COLLECT are provided
         *collect_submodules('textual.drivers'),
         *collect_submodules('rich._unicode_data'),
     ],
-    excludes=['tkinter', 'backend', 'crypto.aes_python'],  # the old Tk interface, the server, unused code
+    excludes=['tkinter', 'backend', 'crypto.aes.aes_python'],  # the old Tk interface, the server, unused code
 )
 
 pyz = PYZ(analysis.pure)  # noqa: F821

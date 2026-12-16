@@ -17,7 +17,7 @@ from subprocess import PIPE, Popen
 from threading import Thread
 
 # Local Imports
-from crypto.aes import aes_decrypt, aes_encrypt
+from crypto.aes.aes import aes_decrypt, aes_encrypt
 from crypto.ec.elliptic_curves import EllipticCurve, EllipticCurveKeys, Point
 from crypto.server_words import load_words, server_words
 from protocol import Protocol, ProtocolError

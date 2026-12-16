@@ -4,7 +4,7 @@ import os
 import unittest
 
 # Local Imports
-from crypto.aes import (
+from crypto.aes.aes import (
     InvalidTag,
     aes_decrypt,
     aes_encrypt,
@@ -18,7 +18,7 @@ PROJECT_ROOT: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 class TestAESGCM(unittest.TestCase):
 
     def setUp(self) -> None:
-        self.aes_algorithm = ctypes.CDLL(os.path.join(PROJECT_ROOT, 'crypto', 'aes_algorithm.so'))
+        self.aes_algorithm = ctypes.CDLL(os.path.join(PROJECT_ROOT, 'crypto', 'aes', 'aes_algorithm.so'))
         args = (
             [ctypes.POINTER(ctypes.c_char)] * 4 +
             [ctypes.c_int, ctypes.c_long, ctypes.c_int, ctypes.c_int] +

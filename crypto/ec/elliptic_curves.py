@@ -7,7 +7,7 @@ from math import ceil
 from typing import NamedTuple, Self
 
 # Local Imports
-from crypto.aes import aes_decrypt, aes_encrypt
+from crypto.aes.aes import aes_decrypt, aes_encrypt
 from crypto.ec import fixed_base, jacobian
 from crypto.helpful_functions import bytes_to_int, int_to_bytes, modsqrt
 

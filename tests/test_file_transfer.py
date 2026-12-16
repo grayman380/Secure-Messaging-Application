@@ -19,7 +19,7 @@ from connections import (
     path_from_command,
     safe_filename,
 )
-from crypto.aes import InvalidTag
+from crypto.aes.aes import InvalidTag
 from crypto.huffman import compress, decompress
 from receiver import Receiver
 

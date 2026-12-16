@@ -94,7 +94,7 @@ def aes_encrypt(plaintext: bytes, key: bytes, aad: bytes = b'', iv: bytes = b'')
         raise ValueError(f'Invalid key size: {len(key)} bytes (it must be 16, 24 or 32)')
 
     if not iv:  # If no IV is given, generate a random one
-        iv: bytes = secrets.token_bytes(12)  # 96 bits
+        iv = secrets.token_bytes(12)  # 96 bits
 
     c_key, c_plaintext, c_aad, c_iv, c_ciphertext, c_tag = initialise_ctypes_arrays(key, plaintext, iv, aad)
     AES.aesGCMEncrypt(c_key, c_plaintext, c_aad, c_iv, len(key), len(plaintext), len(aad), len(iv), c_ciphertext, c_tag)
@@ -115,8 +115,3 @@ def aes_decrypt(input_data: bytes, key: bytes, aad: bytes = b'') -> bytes:
         raise InvalidTag('Incorrect GMAC generated. Some bits flipped or wrong key was used.')
 
     return c_plaintext.raw
-
-
-if __name__ == '__main__':
-    import os
-    os.system('clear')

@@ -14,7 +14,7 @@ from collections.abc import Callable
 from hashlib import pbkdf2_hmac
 from threading import RLock, Thread
 
-from crypto.aes import aes_encrypt
+from crypto.aes.aes import aes_encrypt
 from crypto.ec.elliptic_curves import EllipticCurve, EllipticCurveKeys, Point
 from crypto.huffman import compress, decompress
 from crypto.signal_protocol import DoubleRatchet

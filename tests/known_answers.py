@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 # Local Imports
-from crypto.aes_python import encrypt_block, expand_key
+from crypto.aes.aes_python import encrypt_block, expand_key
 
 VECTORS_DIR: str = os.path.join(os.path.dirname(__file__), 'vectors')
 

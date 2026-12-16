@@ -11,7 +11,7 @@ the event a key gets comprimised.'''
 from hashlib import pbkdf2_hmac
 
 # Local Imports
-from crypto.aes import aes_decrypt, aes_encrypt
+from crypto.aes.aes import aes_decrypt, aes_encrypt
 from crypto.ec.elliptic_curves import (
     EllipticCurve,
     EllipticCurveKeys,

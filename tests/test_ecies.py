@@ -7,7 +7,7 @@ key differently, and decrypt accepting something it shouldn't. Run from the proj
 import unittest
 
 # Local Imports
-from crypto.aes import InvalidTag
+from crypto.aes.aes import InvalidTag
 from crypto.ec.elliptic_curves import EllipticCurve, Point
 from protocol import Protocol
 

@@ -11,7 +11,7 @@ from unittest import mock
 # Local Imports
 from client import SERVER_UID, Client, ClientError
 from connections import Connection, Peer, SessionError
-from crypto.aes import InvalidTag
+from crypto.aes.aes import InvalidTag
 from crypto.ec.elliptic_curves import EllipticCurve
 from crypto.server_words import server_words
 from crypto.signal_protocol import DoubleRatchet
