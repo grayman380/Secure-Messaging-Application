@@ -5,6 +5,9 @@ Outline:
 This file holds a number of functions that
 are useful throughout the messaging protocol'''
 
+# Python Import
+from typing import Literal
+
 
 def extract_bytes_from_data(data: bytes, no_of_bytes: int) -> tuple[bytes, bytes]:
     '''Returns the first no_of_bytes bytes from the data object and slice the data.
@@ -12,12 +15,12 @@ def extract_bytes_from_data(data: bytes, no_of_bytes: int) -> tuple[bytes, bytes
     return data[:no_of_bytes], data[no_of_bytes:]
 
 
-def int_to_bytes(x: int, order: str = 'big') -> bytes:
+def int_to_bytes(x: int, order: Literal['little', 'big'] = 'big') -> bytes:
     '''Converts any size integer to bytes'''
     return x.to_bytes((x.bit_length() + 7) // 8, order)
 
 
-def bytes_to_int(xbytes: bytes, order: str = 'big') -> int:
+def bytes_to_int(xbytes: bytes, order: Literal['little', 'big'] = 'big') -> int:
     '''Converts bytes to integer'''
     return int.from_bytes(xbytes, order)
 
