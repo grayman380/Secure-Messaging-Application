@@ -18,7 +18,7 @@ from threading import Thread
 
 # Local Imports
 from crypto.aes import aes_decrypt, aes_encrypt
-from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
+from crypto.ec.elliptic_curves import EllipticCurve, EllipticCurveKeys, Point
 from crypto.server_words import load_words, server_words
 from protocol import Protocol, ProtocolError
 
@@ -105,7 +105,7 @@ class ServerSocket(Thread):
         '''Ephemeral ECDH signed with ECDSA'''
         # Unload the curve name and the client's ephemeral public key
         curve_name: str = data_dict['curve_name']
-        client_ephemeral_public: tuple[int, int] = data_dict['client_ephemeral_public']
+        client_ephemeral_public: Point = data_dict['client_ephemeral_public']
         if curve_name != self.server.curve_name:  # everyone on a server must use its curve (see ServerCurve)
             raise ProtocolError(f'This server uses {self.server.curve_name}, not {curve_name}')
 
@@ -130,7 +130,7 @@ class ServerSocket(Thread):
                                        document=document, signature=signature))
 
         # Generate the shared key by multiplying the client's point by your random integer
-        dh_output: bytes = self.ec.encode_point(self.ec.multiply(ephemeral_keys.private, client_ephemeral_public))
+        dh_output: bytes = self.ec.encode_point(ephemeral_keys.private * client_ephemeral_public)
         self.shared_key: bytes = pbkdf2_hmac('sha3_256', dh_output, bytes(16), 100000)   # 256 bit key
 
     def register_uid_command(self) -> None:
@@ -187,9 +187,9 @@ class ServerSocket(Thread):
         also tests if the signature is valid.'''
         self.encoded_SPK: bytes = data_dict['encoded_SPK']
         self.signature: bytes = data_dict['signature']
-        self.OPKs: list[tuple[int, int]] = data_dict['OPKs']
+        self.OPKs: list[Point] = data_dict['OPKs']
 
-        if not self.ec.verify(self.signature, self.encoded_SPK, self.ec.decompress_point(self.comp_public_IK)):
+        if not self.ec.verify(self.signature, self.encoded_SPK, Point.decompress(self.comp_public_IK, self.ec)):
             raise ProtocolError('Prekey Bundle Signature Invalid')
 
     def establish_connection_command(self, data_dict: dict) -> None:

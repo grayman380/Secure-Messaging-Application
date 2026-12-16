@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 
 # Local Imports
 from backend.server import ServerSocket
-from crypto.elliptic_curves import EllipticCurve
+from crypto.ec.elliptic_curves import EllipticCurve
 from protocol import Protocol, ProtocolError
 
 

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from functools import cache
 
 # Local Imports
-from crypto.elliptic_curves import EllipticCurve
+from crypto.ec.elliptic_curves import EllipticCurve, Point
 from crypto.server_words import load_words, word_set
 
 
@@ -223,8 +223,8 @@ class Protocol:
     #####################################################################################
     # HANDSHAKE
     @staticmethod
-    def server_hello_signed_data(ec: EllipticCurve, document: bytes, client_ephemeral_public: tuple[int, int],
-                                 server_ephemeral_public: tuple[int, int]) -> bytes:
+    def server_hello_signed_data(ec: EllipticCurve, document: bytes, client_ephemeral_public: Point,
+                                 server_ephemeral_public: Point) -> bytes:
         '''What the server signs in its ServerHello, and the client checks the signature against.
 
         The document alone isn't enough: it says nothing about the keys the connection's encryption
@@ -410,11 +410,10 @@ class Protocol:
         return b64encode(value).decode('ascii')
 
     @staticmethod
-    def _encode_point(name: str, point) -> list[str]:
-        if (not isinstance(point, (tuple, list)) or len(point) != 2
-                or not all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in point)):
-            raise ProtocolError(f"'{name}' must be an (x, y) tuple of non-negative ints")
-        return [format(point[0], 'x'), format(point[1], 'x')]
+    def _encode_point(name: str, point: Point) -> list[str]:
+        if not isinstance(point, Point):
+            raise ProtocolError(f"'{name}' must be a valid Point object.")
+        return [format(point.x, 'x'), format(point.y, 'x')]  # return as list of x and y as hex
 
     #####################################################################################
     # DECODING AND VALIDATING VALUES
@@ -506,29 +505,32 @@ class Protocol:
             raise ProtocolError(f"'{name}' is not valid base64") from error
 
     @classmethod
-    def _decode_point(cls, name: str, value, ec: EllipticCurve) -> tuple[int, int]:
-        if (not isinstance(value, list) or len(value) != 2
-                or not all(isinstance(c, str) and cls._HEX_COORDINATE.fullmatch(c) for c in value)):
+    def _decode_point(cls, name: str, value, ec: EllipticCurve) -> Point:
+        if (not isinstance(value, list)
+            or len(value) != 2
+            or not all(isinstance(c, str) and cls._HEX_COORDINATE.fullmatch(c) for c in value)):
             raise ProtocolError(f"'{name}' must be a pair of lowercase hex strings")
-        x, y = int(value[0], 16), int(value[1], 16)
-        if not (x < ec.point and y < ec.point) or not ec.is_point_on_curve(x, y):
-            raise ProtocolError(f"'{name}' is not a point on {ec.name}")
-        return x, y
+
+        try:
+            return Point(int(value[0], 16), int(value[1], 16), ec)
+        except ValueError as error:
+            raise ProtocolError(f"'{name}' is not a point on {ec.name}") from error
 
     @classmethod
     def _decode_compressed_point(cls, name: str, value, ec: EllipticCurve) -> bytes:
         '''Checks the bytes are a valid compressed point, and returns the bytes unchanged
         (that's the form the rest of the code expects for these fields).'''
         raw: bytes = cls._decode_bytes(name, value)
+
         if len(raw) != ec.cpwps or raw[0] not in (2, 3):
             raise ProtocolError(f"'{name}' is not a compressed point on {ec.name}")
-        if int.from_bytes(raw[1:], 'big') >= ec.point:
+        
+        if int.from_bytes(raw[1:], 'big') >= ec.p:
             raise ProtocolError(f"'{name}' is not a compressed point on {ec.name}")
+
         try:
             # decompress_point fails (AssertionError in modsqrt) when x has no square root
-            x, y = ec.decompress_point(raw)
+            _ = Point.decompress(raw, ec)
         except Exception as error:
             raise ProtocolError(f"'{name}' is not a compressed point on {ec.name}") from error
-        if not ec.is_point_on_curve(x, y):  # also catches a bad result if asserts are disabled (python -O)
-            raise ProtocolError(f"'{name}' is not a compressed point on {ec.name}")
         return raw

@@ -140,9 +140,22 @@ async def wait_until(pilot, condition, timeout: float = 5) -> None:
 
 
 async def type_into(pilot, selector: str, text: str) -> None:
+    '''Puts text in a field all at once, for tests that only need it there.
+
+    Each pilot.press() waits for the app to go idle (over 100 ms a key), so typing setup
+    text key by key made the UI tests slow. Use press_into to test typing itself.'''
+    field = pilot.app.screen.query_one(selector, Input)
+    field.focus()
+    await pilot.pause()
+    field.insert_text_at_cursor(text)
+    await pilot.pause()
+
+
+async def press_into(pilot, selector: str, text: str) -> None:
+    '''Types text into a field one key at a time, as a user would.'''
     pilot.app.screen.query_one(selector, Input).focus()
     await pilot.pause()
-    await pilot.press(*[' ' if c == ' ' else c for c in text])
+    await pilot.press(*text)
 
 
 def message(app) -> str:
@@ -284,9 +297,9 @@ class TestLoginScreen(unittest.IsolatedAsyncioTestCase):
     async def test_uid_field_only_accepts_valid_characters(self):
         app = MessengerApp(FakeClient())
         async with app.run_test() as pilot:
-            await type_into(pilot, '#login-uid', 'Ab-c!d 1')  # letters, hyphens and spaces only
+            await press_into(pilot, '#login-uid', 'Ab-c!d 1')  # letters, hyphens and spaces only
             self.assertEqual(app.screen.query_one('#login-uid', Input).value, 'Ab-cd ')
-            await type_into(pilot, '#login-uid', 'x' * 50)
+            await press_into(pilot, '#login-uid', 'x' * 50)
             self.assertEqual(len(app.screen.query_one('#login-uid', Input).value), 40)
 
     async def test_uid_words_are_completed_from_the_list(self):
@@ -323,13 +336,13 @@ class TestLoginScreen(unittest.IsolatedAsyncioTestCase):
         app = MessengerApp(client)
         async with app.run_test() as pilot:
             await wait_until(pilot, client.connected.is_set)
-            await type_into(pilot, '#login-uid', 'apple river')
+            await press_into(pilot, '#login-uid', 'apple river')
             await pilot.press('enter', 'enter')
             self.assertIn('it has 2 words, but unique IDs have three', message(app))
-            await type_into(pilot, '#login-uid', 'apple river tunnle')  # focusing selects the old text, so this replaces it
+            await press_into(pilot, '#login-uid', 'apple river tunnle')  # focusing selects the old text, so this replaces it
             await pilot.press('enter', 'enter')
             self.assertIn("'tunnle' isn't one of the words unique IDs are made from (did you mean 'tunnel'?)", message(app))
-            await type_into(pilot, '#login-uid', 'Apple River Stone')
+            await press_into(pilot, '#login-uid', 'Apple River Stone')
             await pilot.press('enter', 'enter')
             self.assertIn('Enter your password', message(app))
             self.assertEqual(client.calls, [])

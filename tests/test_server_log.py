@@ -13,7 +13,7 @@ from unittest import mock
 # Local Imports
 from backend import server
 from backend.server import FROM_ARROW, TO_ARROW, format_address
-from crypto.elliptic_curves import EllipticCurve
+from crypto.ec.elliptic_curves import EllipticCurve
 from protocol import Protocol
 
 EC = EllipticCurve('P-256')

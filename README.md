@@ -26,6 +26,8 @@ It takes the host of the server that you wish to connect to; if it's left out, t
 The tests are in the `tests` folder. Run them all from the project folder with  
 `python3 -m unittest`
 
+The cryptography is also checked against official test vectors, in `tests/vectors` (its README says where each came from): NIST's for the elliptic curves and ML-KEM, and the HQC team's for HQC. Tests of ML-KEM and HQC code that hasn't been written yet are skipped. Only the first 10 cases of each large HQC file run by default; `KNOWN_ANSWERS=all python3 -m unittest` runs every one.
+
 ## Building the app
 The client can be built into a program people double-click, with Python and everything else inside it. Each platform has to be built on that platform. From the project folder:
 

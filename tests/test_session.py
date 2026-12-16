@@ -12,7 +12,7 @@ from unittest import mock
 from client import SERVER_UID, Client, ClientError
 from connections import Connection, Peer, SessionError
 from crypto.aes import InvalidTag
-from crypto.elliptic_curves import EllipticCurve
+from crypto.ec.elliptic_curves import EllipticCurve
 from crypto.server_words import server_words
 from crypto.signal_protocol import DoubleRatchet
 from protocol import Protocol, ProtocolError
@@ -37,9 +37,9 @@ class TestRatchetRollback(unittest.TestCase):
 
     def test_a_message_from_another_session_does_not_break_this_one(self):
         bob_keys = EC.generate_key_pair()
-        alice = DoubleRatchet(EC, bytes(32), bob_keys.public)
-        bob = DoubleRatchet(EC, bytes(32), bob_keys)
-        stranger = DoubleRatchet(EC, bytes(range(32)), bob_keys.public)  # a different session
+        alice = DoubleRatchet(EC, bytes(32), received_dh_key=bob_keys.public)
+        bob = DoubleRatchet(EC, bytes(32), sending_dh_key_pair=bob_keys)
+        stranger = DoubleRatchet(EC, bytes(range(32)), received_dh_key=bob_keys.public)  # a different session
 
         self.assertEqual(bob.ratchet_decrypt(alice.ratchet_encrypt(b'one')), b'one')
         with self.assertRaises(InvalidTag):
@@ -50,8 +50,8 @@ class TestRatchetRollback(unittest.TestCase):
 
     def test_a_tampered_message_does_not_use_up_its_key(self):
         bob_keys = EC.generate_key_pair()
-        alice = DoubleRatchet(EC, bytes(32), bob_keys.public)
-        bob = DoubleRatchet(EC, bytes(32), bob_keys)
+        alice = DoubleRatchet(EC, bytes(32), received_dh_key=bob_keys.public)
+        bob = DoubleRatchet(EC, bytes(32), sending_dh_key_pair=bob_keys)
         message = alice.ratchet_encrypt(b'hello')
         tampered = message[:-1] + bytes([message[-1] ^ 1])
         with self.assertRaises(InvalidTag):

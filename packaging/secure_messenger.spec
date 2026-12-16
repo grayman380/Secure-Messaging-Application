@@ -21,7 +21,6 @@ analysis = Analysis(  # noqa: F821 - Analysis, PYZ, EXE and COLLECT are provided
     binaries=[(os.path.join(ROOT, 'crypto', AES_LIBRARY), 'crypto')],
     datas=[
         (os.path.join(ROOT, 'crypto', 'wordlist.txt'), 'crypto'),
-        (os.path.join(ROOT, 'crypto', 'curves.json'), 'crypto'),
     ],
     hiddenimports=[
         'terminal_ui',  # imported inside client.py's __main__ block

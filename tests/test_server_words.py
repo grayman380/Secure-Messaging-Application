@@ -11,7 +11,7 @@ from unittest import mock
 # Local Imports
 from client import Client
 from crypto import server_words as words_module
-from crypto.elliptic_curves import EllipticCurve
+from crypto.ec.elliptic_curves import EllipticCurve
 from crypto.server_words import (
     WORD_COUNT,
     load_words,

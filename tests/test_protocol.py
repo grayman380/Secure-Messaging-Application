@@ -8,7 +8,7 @@ import unittest
 from base64 import b64encode
 from secrets import token_bytes
 
-from crypto.elliptic_curves import EllipticCurve
+from crypto.ec.elliptic_curves import EllipticCurve
 
 # Local Imports
 from protocol import Protocol, ProtocolError
@@ -84,9 +84,9 @@ class TestProtocol(unittest.TestCase):
                 Protocol.decode(payload)
 
     def test_invalid_curve_point_rejected(self):
-        x, y = self.keys.public
+        x, y = self.keys.public.x, self.keys.public.y
         for bad in ([format(x, 'x'), format(y + 1, 'x')],                 # off the curve
-                    [format(x + self.ec.point, 'x'), format(y, 'x')],     # coordinate >= p
+                    [format(x + self.ec.p, 'x'), format(y, 'x')],     # coordinate >= p
                     [format(x, 'x')],                                     # wrong length
                     ['-1', '-1'], ['0x1f', '2'], ['ABC', 'def'], [1, 2]):  # bad hex / not strings
             with self.subTest(point=bad), self.assertRaises(ProtocolError):
@@ -97,7 +97,7 @@ class TestProtocol(unittest.TestCase):
         good = self.ec.encode_point(self.keys.public)
         # find an x with no square root, so the "point" doesn't exist on the curve
         not_on_curve = next(b'\x02' + x.to_bytes(32, 'big') for x in range(2, 100)
-                            if pow(x**3 + self.ec.a*x + self.ec.b, (self.ec.point - 1) // 2, self.ec.point) != 1)
+                            if pow(x**3 + self.ec.a*x + self.ec.b, (self.ec.p - 1) // 2, self.ec.p) != 1)
         for bad in (good[:-1], b'\x04' + good[1:], not_on_curve):
             with self.subTest(point=bad), self.assertRaises(ProtocolError):
                 Protocol.decode(self.raw({'cmd': 'PrekeyBundle', 'peer_uid': 'maple-orbit-tunnel', 'IPK': b64encode(bad).decode(),

@@ -15,7 +15,7 @@ from hashlib import pbkdf2_hmac
 from threading import RLock, Thread
 
 from crypto.aes import aes_encrypt
-from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
+from crypto.ec.elliptic_curves import EllipticCurve, EllipticCurveKeys, Point
 from crypto.huffman import compress, decompress
 from crypto.signal_protocol import DoubleRatchet
 from paths import received_files_dir
@@ -406,8 +406,8 @@ class Connection:
         bob_prekey_bundle is a validated PrekeyBundle message."""
 
         # Split bob's prekey bundle into the relevant data
-        ipk_bob: tuple[int, int] = self.ec.decompress_point(bob_prekey_bundle['IPK'])
-        spk_bob: tuple[int, int] = self.ec.decompress_point(bob_prekey_bundle['SPK'])
+        ipk_bob: Point = Point.decompress(bob_prekey_bundle['IPK'], self.ec)
+        spk_bob: Point = Point.decompress(bob_prekey_bundle['SPK'], self.ec)
         signature: bytes = bob_prekey_bundle['signature']
 
         # Verify signature
@@ -415,29 +415,28 @@ class Connection:
             raise SessionError("their keys aren't signed properly, so they may not really be theirs")
 
         # Perform the Diffie-Hellman exchanges and combine them
-        dh1: bytes = self.ec.encode_point(self.ec.multiply(self.IK.private, spk_bob))
-        dh2: bytes = self.ec.encode_point(self.ec.multiply(self.EKa.private, ipk_bob))
-        dh3: bytes = self.ec.encode_point(self.ec.multiply(self.EKa.private, spk_bob))
+        dh1: bytes = self.ec.encode_point(self.IK.private * spk_bob)
+        dh2: bytes = self.ec.encode_point(self.EKa.private * ipk_bob)
+        dh3: bytes = self.ec.encode_point(self.EKa.private * spk_bob)
         dhs: bytes = dh1 + dh2 + dh3
 
         # Handle the case that a one-time key was also transmitted
         opk_exists: bool = 'OPK' in bob_prekey_bundle
-        public_opk_bob: tuple[int, int] = (0, 0)  # default
+
         if opk_exists:  # if an OPK was given
-            public_opk_bob: tuple[int, int] = bob_prekey_bundle['OPK']
-            dhs += self.ec.encode_point(self.ec.multiply(self.EKa.private, public_opk_bob))
+            public_opk_bob: Point = bob_prekey_bundle['OPK']
+            dhs += self.ec.encode_point(self.EKa.private * public_opk_bob)
 
         # Produce the shared secret, build the double ratchet and encrypt the initial message
         shared_secret = pbkdf2_hmac('sha3_512', dhs, b'', 10000, 32)
-        self.double_ratchet = DoubleRatchet(self.ec, shared_secret, ipk_bob)
+        self.double_ratchet = DoubleRatchet(self.ec, shared_secret, received_dh_key=ipk_bob)
         ciphertext: bytes = self.double_ratchet.ratchet_encrypt(f'{self.uid} has requested to chat'.encode())
 
         # Build the initial message, then send the data to bob
-        data_dict: dict[str, tuple[int, int] | bytes] = {
-            'IPKa': self.IK.public, 'EPKa': self.EKa.public, 'ciphertext': ciphertext
-        }
+        data_dict: dict[str, Point | bytes] = {'IPKa': self.IK.public, 'EPKa': self.EKa.public, 'ciphertext': ciphertext}
         if opk_exists:
             data_dict['OPKb'] = public_opk_bob
+
         self.send_data(Protocol.encode('X3DHInit', **data_dict))
 
         if not self.wins_tie_break():  # the peer may yet turn out to have started a session too
@@ -449,25 +448,25 @@ class Connection:
         initial_message is a validated X3DHInit message: IPKa, EPKa, ciphertext and optionally OPKb."""
 
         # Split Alice's prekey message into the relevant data
-        ipk_alice: tuple[int, int] = initial_message['IPKa']
-        epk_alice: tuple[int, int] = initial_message['EPKa']
+        ipk_alice: Point = initial_message['IPKa']
+        epk_alice: Point = initial_message['EPKa']
         ciphertext: bytes = initial_message['ciphertext']
 
         # Perform the Diffie-Hellman exchanges and combine them
-        dh1: bytes = self.ec.encode_point(self.ec.multiply(self.SPK.private, ipk_alice))
-        dh2: bytes = self.ec.encode_point(self.ec.multiply(self.IK.private, epk_alice))
-        dh3: bytes = self.ec.encode_point(self.ec.multiply(self.SPK.private, epk_alice))
+        dh1: bytes = self.ec.encode_point(self.SPK.private * ipk_alice)
+        dh2: bytes = self.ec.encode_point(self.IK.private * epk_alice)
+        dh3: bytes = self.ec.encode_point(self.SPK.private * epk_alice)
         dhs: bytes = dh1 + dh2 + dh3
 
         # Test if OPK was used and find the private component relating to the compressed public
         if 'OPKb' in initial_message:
             for key in self.OPKs:
                 if key.public == initial_message['OPKb']:
-                    dhs += self.ec.encode_point(self.ec.multiply(key.private, epk_alice))
+                    dhs += self.ec.encode_point(key.private * epk_alice)
 
-        # Produce sharered secret, build double ratchet and decrypt initial message
+        # Produce shared secret, build double ratchet and decrypt initial message
         shared_secret = pbkdf2_hmac('sha3_512', dhs, b'', 10000, 32)
-        self.double_ratchet = DoubleRatchet(self.ec, shared_secret, self.IK)
+        self.double_ratchet = DoubleRatchet(self.ec, shared_secret, sending_dh_key_pair=self.IK)
         self.double_ratchet.ratchet_decrypt(ciphertext)  # the initial message: '<uid> has requested to chat'
 
         self.use_double_ratchet = True

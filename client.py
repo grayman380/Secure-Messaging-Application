@@ -25,7 +25,7 @@ from secrets import compare_digest, token_bytes
 # Local Imports
 from connections import Connection, Peer
 from crypto.aes import aes_encrypt
-from crypto.elliptic_curves import EllipticCurve, EllipticCurveKeys
+from crypto.ec.elliptic_curves import EllipticCurve, EllipticCurveKeys, Point
 from crypto.helpful_functions import int_to_bytes
 from crypto.server_words import server_fingerprint, words_from_fingerprint
 from paths import identity_keys_dir, load_settings, save_setting
@@ -335,8 +335,8 @@ class Client:
         # Validate the server's response and unload it into the relevant data
         data_dict: dict = Protocol.decode(self.get_data_from_server(), self.ec, expected='ServerHello')
         server_keys: dict[str, bytes] = data_dict['server_keys']  # compressed points, one per curve
-        public_iks: tuple[int, int] = self.ec.decode_point(server_keys[self.curve_name])
-        public_eks: tuple[int, int] = data_dict['public_EKs']
+        public_iks: Point = self.ec.decode_point(server_keys[self.curve_name])
+        public_eks: Point = data_dict['public_EKs']
         document: bytes = data_dict['document']
         signature: bytes = data_dict['signature']
 
@@ -352,7 +352,7 @@ class Client:
         self.server_words = words_from_fingerprint(self.server_fingerprint)
 
         # Perform Diffie-Hellman and generate shared secret
-        dh_output: bytes = self.ec.encode_point(self.ec.multiply(ephemeral_keys.private, public_eks))
+        dh_output: bytes = self.ec.encode_point(ephemeral_keys.private * public_eks)
         self.shared_key: bytes = pbkdf2_hmac('sha3_256', dh_output, bytes(16), 100000)  # 256 bit key
 
     def generate_and_send_prekeys_to_server(self):
