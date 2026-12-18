@@ -42,6 +42,10 @@ from tests.known_answers import (
 
 RANDOM = random.Random(207)
 
+# Known-answer cases of the whole KEM to run by default, per parameter set: each one is a keygen, an encaps
+# and a decaps, about a second for HQC-5. KNOWN_ANSWERS=all (or a number) overrides it.
+KEM_SAMPLE: int = 3
+
 # The generator polynomial of each parameter set's Reed-Solomon code, lowest degree first (RS_POLY_COEFS
 # in the reference code's parameters.h)
 GENERATOR_POLYNOMIALS: dict[str, list[int]] = {
@@ -69,6 +73,16 @@ def intermediates(params: ParameterSet) -> dict[str, dict[str, str]]:
 
 def weight(v: int) -> int:
     return v.bit_count()
+
+
+def positions(v: int) -> set[int]:
+    '''Where v's 1s are (its support).'''
+    found: set[int] = set()
+    while v:
+        lowest = v & -v
+        found.add(lowest.bit_length() - 1)
+        v ^= lowest
+    return found
 
 
 class HqcTestCase(KnownAnswerTestCase):
@@ -150,6 +164,19 @@ class TestPolynomials(HqcTestCase):
         self.assertEqual(self.call(polynomials.to_bytes, 0b1_0000_0001, 3), bytes([1, 1, 0]))
         self.assertEqual(self.call(polynomials.from_bytes, bytes([0xFF, 0xFF]), 12), 0xFFF)  # bits past 12 dropped
 
+    def test_mult64(self):
+        def long_multiplication(a: int, b: int) -> int:
+            result = 0
+            for i in range(64):
+                if (b >> i) & 1:
+                    result ^= a << i
+            return result
+        top = (1 << 64) - 1
+        pairs = [(0, 0), (top, top), (1, 1 << 63), (1 << 63, 1 << 63), (top, 1)]
+        pairs += [(RANDOM.getrandbits(64), RANDOM.getrandbits(64)) for _ in range(2000)]
+        for a, b in pairs:
+            self.assertEqual(self.call(polynomials.mult64, a, b), long_multiplication(a, b), f'mult64({a:#x}, {b:#x})')
+
     def test_multiplying_wraps_round(self):
         params = PARAMETER_SETS['HQC-1']
         self.assertEqual(self.call(polynomials.multiply, 1 << (params.n - 1), 0b10, params), 1)  # X^(n-1) * X = X^n = 1
@@ -179,6 +206,31 @@ class TestSampling(HqcTestCase):
             keygen = values['KEYGEN']
             h = sampling.random_vector(hashes.xof(bytes.fromhex(keygen['seed_ek'])), params)
             self.assertVectorsEqual(h, little_endian_int(keygen['h']), 'h')
+        self.for_each_parameter_set(check)
+
+    def test_vector_from_support(self):
+        self.assertEqual(self.call(sampling.vector_from_support, []), 0)
+        self.assertEqual(sampling.vector_from_support([0, 9, 17668]), 1 | 1 << 9 | 1 << 17668)
+        self.assertEqual(sampling.vector_from_support([9, 0]), 1 | 1 << 9, 'the order of the positions does not matter')
+
+    def test_sample_support_1(self):
+        def check(params, values):
+            keygen = values['KEYGEN']
+            stream = hashes.xof(bytes.fromhex(keygen['seed_dk']))
+            for name in ('y', 'x'):  # y first, from the same stream
+                support = sampling.sample_support_1(stream, params, params.omega)
+                self.assertEqual(len(support), params.omega, f'the support of {name} has the wrong length')
+                self.assertEqual(set(support), positions(little_endian_int(keygen[name])), f'the support of {name}')
+        self.for_each_parameter_set(check)
+
+    def test_sample_support_2(self):
+        def check(params, values):
+            encaps = values['ENCAPS']
+            stream = hashes.xof(bytes.fromhex(encaps['theta']))
+            for name, weight in (('r2', params.omega_r), ('e', params.omega_e), ('r1', params.omega_r)):  # in this order
+                support = sampling.sample_support_2(stream, params, weight)
+                self.assertEqual(len(support), weight, f'the support of {name} has the wrong length')
+                self.assertEqual(set(support), positions(little_endian_int(encaps[name])), f'the support of {name}')
         self.for_each_parameter_set(check)
 
     def test_fixed_weight_by_rejection(self):
@@ -240,15 +292,20 @@ class TestReedSolomon(KnownAnswerTestCase):
 
     def test_syndromes(self):
         self.for_each(lambda params, values: self.assertEqual(
-            reed_solomon.syndromes(values['corrupted'], params), list(values['syndromes'])))
+            reed_solomon.compute_syndromes(values['corrupted'], params), list(values['syndromes'])))
 
     def test_error_locator(self):
         self.for_each(lambda params, values: self.assertEqual(
-            reed_solomon.error_locator(list(values['syndromes']), params), list(values['sigma'])), correctable_only=True)
+            reed_solomon.compute_error_locator(list(values['syndromes']), params), list(values['sigma'])), correctable_only=True)
 
     def test_error_positions(self):
         self.for_each(lambda params, values: self.assertEqual(
-            reed_solomon.error_positions(list(values['sigma']), params), list(values['error_positions'])), correctable_only=True)
+            reed_solomon.compute_error_positions(list(values['sigma']), params), list(values['error_positions'])), correctable_only=True)
+
+    def test_correct_errors(self):
+        self.for_each(lambda params, values: self.assertEqual(
+            reed_solomon.correct_errors(values['corrupted'], list(values['syndromes']), list(values['sigma']),
+                                        list(values['error_positions']), params), values['decoded']), correctable_only=True)
 
     def test_decode(self):
         self.for_each(lambda params, values: self.assertEqual(reed_solomon.decode(values['corrupted'], params), values['decoded']),
@@ -257,28 +314,79 @@ class TestReedSolomon(KnownAnswerTestCase):
 
 class TestReedMuller(HqcTestCase):
 
+    def test_encode_symbol(self):
+        rows = [bytes(reed_muller.RM_GENERATOR_MATRIX[16 * i:16 * i + 16]) for i in range(8)]
+        self.assertEqual(self.call(reed_muller.encode_symbol, 0), bytes(16))
+        for i in range(8):  # bit 7 - i picks row i
+            self.assertEqual(reed_muller.encode_symbol(0x80 >> i), rows[i], f'encode_symbol({0x80 >> i:#04x})')
+        for a, b in [(0x12, 0x34), (0xFF, 0x0F), (0xA5, 0x5A)]:  # the code is linear: XOR of messages, XOR of codewords
+            self.assertEqual(reed_muller.encode_symbol(a ^ b),
+                             bytes(x ^ y for x, y in zip(reed_muller.encode_symbol(a), reed_muller.encode_symbol(b), strict=True)))
+
+    def test_expand_and_sum(self):
+        for params in PARAMETER_SETS.values():
+            with self.subTest(params=params.name):
+                block = bytearray(params.n2 // 8)
+                block[0] = 0x80        # copy 0, byte 0, top bit: position 0
+                block[16] = 0x80       # copy 1, the same position
+                block[16 + 15] = 0x01  # copy 1, byte 15, bottom bit: position 127
+                block[32 + 2] = 0x40   # copy 2, byte 2, second bit: position 17
+                expected = [0] * 128
+                expected[0], expected[127], expected[17] = 2, 1, 1
+                self.assertEqual(self.call(reed_muller.expand_and_sum, bytes(block), params), expected)
+
+    def test_hadamard(self):
+        for params in PARAMETER_SETS.values():
+            with self.subTest(params=params.name):
+                bit_sums = [RANDOM.randint(0, params.multiplicity) for _ in range(128)]
+                copy = list(bit_sums)
+                expected = [sum(bit_sums[x] * (-1) ** (i & x).bit_count() for x in range(128)) for i in range(128)]
+                expected[0] -= 64 * params.multiplicity
+                self.assertEqual(self.call(reed_muller.hadamard, bit_sums, params), expected)
+                self.assertEqual(bit_sums, copy, "hadamard changed the list it was given")
+
+    def test_find_peaks(self):
+        coeffs = [0] * 128
+        coeffs[5] = -7
+        self.assertEqual(self.call(reed_muller.find_peaks, coeffs), 5, 'a negative peak gives the position')
+        coeffs[5] = 7
+        self.assertEqual(reed_muller.find_peaks(coeffs), 0x85, 'a positive peak sets the top bit')
+        coeffs[9] = -7
+        self.assertEqual(reed_muller.find_peaks(coeffs), 0x85, 'a tie goes to the first position')
+        coeffs[9] = -8
+        self.assertEqual(reed_muller.find_peaks(coeffs), 9, 'the largest magnitude wins, whatever its sign')
+
+    def test_every_byte_decodes_from_a_clean_codeword(self):
+        for params in PARAMETER_SETS.values():
+            with self.subTest(params=params.name):
+                for byte in range(256):
+                    block = self.call(reed_muller.encode_symbol, byte) * params.multiplicity
+                    coeffs = self.call(reed_muller.hadamard, self.call(reed_muller.expand_and_sum, block, params), params)
+                    self.assertEqual(self.call(reed_muller.find_peaks, coeffs), byte)
+
     def test_encode(self):
         def check(params, values):
             encaps = values['ENCAPS']
-            self.assertVectorsEqual(reed_muller.encode(bytes.fromhex(encaps['Reed-Solomon code word']), params),
-                                    little_endian_int(encaps['Concatenated code word']), 'the Reed-Muller codeword')
+            self.assertBytesEqual(reed_muller.encode(bytes.fromhex(encaps['Reed-Solomon code word']), params),
+                                  bytes.fromhex(encaps['Concatenated code word']), 'the Reed-Muller codeword')
         self.for_each_parameter_set(check)
 
     def test_decode(self):
         def check(params, values):
             decaps = values['DECAPS']
-            decoded = reed_muller.decode(little_endian_int(decaps['v - Truncate(u.y)']), params)
+            decoded = reed_muller.decode(bytes.fromhex(decaps['v - Truncate(u.y)']), params)
             self.assertEqual(decoded.hex(), decaps['Reed-Muller decoding result (the input for the Reed-Solomon decoding algorithm)'])
         self.for_each_parameter_set(check)
 
     def test_corrects_noise(self):
         params = PARAMETER_SETS['HQC-1']
         symbols = RANDOM.randbytes(params.n1)
-        noisy = self.call(reed_muller.encode, symbols, params)
+        noisy = bytearray(self.call(reed_muller.encode, symbols, params))
         for block in range(params.n1):  # flip 40 of each block's 384 bits
             for bit in RANDOM.sample(range(params.n2), 40):
-                noisy ^= 1 << (block * params.n2 + bit)
-        self.assertEqual(self.call(reed_muller.decode, noisy, params), symbols)
+                position = block * params.n2 + bit
+                noisy[position // 8] ^= 1 << (position % 8)
+        self.assertEqual(self.call(reed_muller.decode, bytes(noisy), params), symbols)
 
 
 class TestConcatenatedCode(HqcTestCase):
@@ -332,7 +440,7 @@ class TestPke(HqcTestCase):
 class TestKem(HqcTestCase):
 
     def known_answers(self, params: ParameterSet) -> list[dict[str, str]]:
-        return read_rsp(vector_path('hqc', folder(params), 'PQCkemKAT_32.rsp.gz'), limit=sample_size())
+        return read_rsp(vector_path('hqc', folder(params), 'PQCkemKAT_32.rsp.gz'), limit=sample_size(default=KEM_SAMPLE))
 
     def test_expand_decapsulation_key(self):
         def check(params, values):

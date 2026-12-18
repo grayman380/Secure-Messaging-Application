@@ -7,7 +7,10 @@ SEED_BYTES: int = 32           # every seed, and the shared key
 SALT_BYTES: int = 16
 SHARED_SECRET_BYTES: int = 32
 GF_POLYNOMIAL: int = 0x11B     # x^8 + x^4 + x^3 + x + 1: GF(2^8) is bytes multiplied mod this (Section 3.5)
+ALPHA: int = 0x03              # the primitive element of GF(2^8): its powers give every non-zero byte (Section 2.1)
 REED_MULLER_LENGTH: int = 128  # RM(1, 7) codewords are 128 bits
+HADAMARD_STAGES: int = 7           # the Hadamard transform over 128 = 2^7 values takes 7 stages (Table 2)
+HADAMARD_REGISTER_SIZE: int = 64   # each stage makes 64 sums and 64 differences (Table 2)
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,7 @@ class ParameterSet:
     omega: int    # the 1s in each secret key vector, x and y
     omega_r: int  # the 1s in r1 and r2 when encrypting
     omega_e: int  # the 1s in e when encrypting
+    mask_n: int
 
     @property
     def multiplicity(self) -> int:
@@ -60,8 +64,8 @@ class ParameterSet:
         return self.vector_bytes + self.truncated_vector_bytes + SALT_BYTES
 
 
-HQC_1 = ParameterSet('HQC-1', n=17669, n1=46, n2=384, k=16, delta=15, omega=67, omega_r=76, omega_e=76)
-HQC_3 = ParameterSet('HQC-3', n=35851, n1=56, n2=640, k=24, delta=16, omega=101, omega_r=114, omega_e=114)
-HQC_5 = ParameterSet('HQC-5', n=57637, n1=90, n2=640, k=32, delta=29, omega=132, omega_r=150, omega_e=150)  # the one to use
+HQC_1 = ParameterSet('HQC-1', n=17669, n1=46, n2=384, k=16, delta=15, omega=67, omega_r=76, omega_e=76, mask_n=0x1F)
+HQC_3 = ParameterSet('HQC-3', n=35851, n1=56, n2=640, k=24, delta=16, omega=101, omega_r=114, omega_e=114, mask_n=0x07)
+HQC_5 = ParameterSet('HQC-5', n=57637, n1=90, n2=640, k=32, delta=29, omega=132, omega_r=150, omega_e=150, mask_n=0x1F)  # the one to use
 
 PARAMETER_SETS: dict[str, ParameterSet] = {params.name: params for params in (HQC_1, HQC_3, HQC_5)}

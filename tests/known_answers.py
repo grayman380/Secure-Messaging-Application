@@ -27,12 +27,13 @@ VECTORS_DIR: str = os.path.join(os.path.dirname(__file__), 'vectors')
 DEFAULT_SAMPLE: int = 10
 
 
-def sample_size() -> int | None:
-    '''How many cases to run from each large file: None means all of them.'''
+def sample_size(default: int = DEFAULT_SAMPLE) -> int | None:
+    '''How many cases to run from each large file: None means all of them. KNOWN_ANSWERS, if set, wins
+    over default (which a slow file can lower).'''
     setting: str = os.environ.get('KNOWN_ANSWERS', '')
     if setting == 'all':
         return None
-    return int(setting) if setting.isdigit() else DEFAULT_SAMPLE
+    return int(setting) if setting.isdigit() else default
 
 
 def vector_path(*parts: str) -> str:
