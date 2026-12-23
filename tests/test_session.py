@@ -11,7 +11,8 @@ from unittest import mock
 # Local Imports
 from client import SERVER_UID, Client, ClientError
 from connections import Connection, Peer, SessionError
-from crypto.aes.aes import InvalidTag
+from crypto import kem
+from crypto.aes.aes import InvalidTag, aes_decrypt
 from crypto.ec.elliptic_curves import EllipticCurve
 from crypto.server_words import server_words
 from crypto.signal_protocol import DoubleRatchet
@@ -20,26 +21,30 @@ from receiver import Receiver
 
 EC = EllipticCurve('P-256')
 LOW_UID, HIGH_UID = 'apple-river-stone', 'cherry-window-violin'  # LOW_UID < HIGH_UID
+KEM = kem.for_curve('P-256')
+KEM_EK, _ = KEM.keygen()  # the X3DH logic tests only need the messages to decode
+AD = bytes(range(2 * EC.cpwps))  # Encode(IK_A) || Encode(IK_B): any fixed bytes will do for the ratchet tests
 
 
 def prekey_bundle(peer_uid: str) -> bytes:
     keys = EC.generate_key_pair()
     return Protocol.encode('PrekeyBundle', peer_uid=peer_uid, IPK=EC.encode_point(keys.public),
-                           SPK=EC.encode_point(keys.public), signature=EC.sign(b'spk', keys.private))
+                           OPK=EC.encode_point(keys.public), PQPK=KEM_EK, signature=EC.sign(b'prekeys', keys.private))
 
 
 def x3dh_init() -> bytes:
     return Protocol.encode('X3DHInit', IPKa=EC.generate_key_pair().public, EPKa=EC.generate_key_pair().public,
-                           ciphertext=b'initial message')
+                           ciphertext=b'initial message', prekey_id=kem.key_id(KEM_EK),
+                           KEM_ciphertext=bytes(KEM.ciphertext_size))
 
 
 class TestRatchetRollback(unittest.TestCase):
 
     def test_a_message_from_another_session_does_not_break_this_one(self):
         bob_keys = EC.generate_key_pair()
-        alice = DoubleRatchet(EC, bytes(32), received_dh_key=bob_keys.public)
-        bob = DoubleRatchet(EC, bytes(32), sending_dh_key_pair=bob_keys)
-        stranger = DoubleRatchet(EC, bytes(range(32)), received_dh_key=bob_keys.public)  # a different session
+        alice = DoubleRatchet(EC, bytes(32), AD, received_dh_key=bob_keys.public)
+        bob = DoubleRatchet(EC, bytes(32), AD, sending_dh_key_pair=bob_keys)
+        stranger = DoubleRatchet(EC, bytes(range(32)), AD, received_dh_key=bob_keys.public)  # a different session
 
         self.assertEqual(bob.ratchet_decrypt(alice.ratchet_encrypt(b'one')), b'one')
         with self.assertRaises(InvalidTag):
@@ -50,13 +55,47 @@ class TestRatchetRollback(unittest.TestCase):
 
     def test_a_tampered_message_does_not_use_up_its_key(self):
         bob_keys = EC.generate_key_pair()
-        alice = DoubleRatchet(EC, bytes(32), received_dh_key=bob_keys.public)
-        bob = DoubleRatchet(EC, bytes(32), sending_dh_key_pair=bob_keys)
+        alice = DoubleRatchet(EC, bytes(32), AD, received_dh_key=bob_keys.public)
+        bob = DoubleRatchet(EC, bytes(32), AD, sending_dh_key_pair=bob_keys)
         message = alice.ratchet_encrypt(b'hello')
         tampered = message[:-1] + bytes([message[-1] ^ 1])
         with self.assertRaises(InvalidTag):
             bob.ratchet_decrypt(tampered)
         self.assertEqual(bob.ratchet_decrypt(message), b'hello')
+
+
+class TestAssociatedData(unittest.TestCase):
+    '''ENCRYPT(mk, plaintext, AD || header): AD and the header are authenticated with every message.'''
+
+    def setUp(self) -> None:
+        self.bob_keys = EC.generate_key_pair()
+        self.alice = DoubleRatchet(EC, bytes(32), AD, received_dh_key=self.bob_keys.public)
+
+    def test_a_different_ad_cannot_decrypt(self):
+        # Same shared secret, different identities: e.g. a session someone else's keys were swapped into
+        other_ad = AD[:-1] + bytes([AD[-1] ^ 1])
+        bob = DoubleRatchet(EC, bytes(32), other_ad, sending_dh_key_pair=self.bob_keys)
+        with self.assertRaises(InvalidTag):
+            bob.ratchet_decrypt(self.alice.ratchet_encrypt(b'hello'))
+
+    def test_a_tampered_header_cannot_decrypt(self):
+        # The previous chain length isn't used to make the first message's key, so before the header was
+        # authenticated, changing it went unnoticed
+        bob = DoubleRatchet(EC, bytes(32), AD, sending_dh_key_pair=self.bob_keys)
+        message = self.alice.ratchet_encrypt(b'hello')
+        tampered = message[:EC.cpwps] + (1).to_bytes(2, 'big') + message[EC.cpwps + 2:]
+        with self.assertRaises(InvalidTag):
+            bob.ratchet_decrypt(tampered)
+        self.assertEqual(bob.ratchet_decrypt(message), b'hello')
+
+    def test_skipped_messages_are_checked_too(self):
+        bob = DoubleRatchet(EC, bytes(32), AD, sending_dh_key_pair=self.bob_keys)
+        first, second = self.alice.ratchet_encrypt(b'first'), self.alice.ratchet_encrypt(b'second')
+        self.assertEqual(bob.ratchet_decrypt(second), b'second')  # first's key is kept as skipped
+        tampered = first[:EC.cpwps] + (1).to_bytes(2, 'big') + first[EC.cpwps + 2:]  # same key, other header
+        with self.assertRaises(InvalidTag):
+            bob.ratchet_decrypt(tampered)
+        self.assertEqual(bob.ratchet_decrypt(first), b'first')
 
 
 def make_connection(uid: str, peer_uid: str) -> Connection:
@@ -328,3 +367,103 @@ class TestReconnecting(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestSendLock(unittest.TestCase):
+    '''The client, its prekey thread and every connection write to the same socket from their own threads.
+    Each message has to reach the socket whole: an interleaved one corrupts it and everything after it.'''
+
+    SENDERS, MESSAGES_EACH, SIZE = 4, 5, 256 * 1024  # big enough that sendall takes more than one write
+
+    def test_messages_sent_at_once_arrive_whole(self):
+        sock, server_end = socket.socketpair()
+        self.addCleanup(sock.close)
+        self.addCleanup(server_end.close)
+
+        client = Client('127.0.0.1', 6174)
+        client.sock, client.shared_key, client.ec, client.IK = sock, bytes(32), EC, EC.generate_key_pair()
+        client.uid, client.receiver = LOW_UID, Receiver(None, [])
+        connections = [client.open_connection(Peer(uid, uid), lambda *_: None)
+                       for uid in (HIGH_UID, 'cherry-window-stone', 'apple-river-violin')]
+        senders = [lambda data: client.send_data_to_server(data)] + [c.send_data for c in connections]
+
+        received: list[bytes] = []
+        reader = threading.Thread(target=self.read_frames, daemon=True,
+                                  args=(server_end, self.SENDERS * self.MESSAGES_EACH, received))
+        reader.start()
+        threads = [threading.Thread(target=lambda send=send, n=n: [send(bytes([n]) * self.SIZE)
+                                                                   for _ in range(self.MESSAGES_EACH)])
+                   for n, send in enumerate(senders)]
+        for thread in threads:
+            thread.start()
+        reader.join(10)  # done once every message is read, or the stream is corrupted
+        for thread in threads:
+            thread.join(1)  # if it was corrupted, a sender may be stuck: the assert says so
+
+        # Each message is one sender's number, repeated: count the ones that arrived whole
+        whole = [message[0] for message in received if message == bytes([message[0]]) * self.SIZE]
+        self.assertEqual(sorted(whole), [n for n in range(self.SENDERS) for _ in range(self.MESSAGES_EACH)])
+
+    @staticmethod
+    def read_frames(sock: socket.socket, count: int, received: list[bytes]) -> None:
+        def read_exactly(length: int) -> bytes:
+            data = b''
+            while len(data) < length:
+                if not (chunk := sock.recv(length - len(data))):
+                    raise ConnectionError
+                data += chunk
+            return data
+
+        try:
+            for _ in range(count):
+                frame = read_exactly(int.from_bytes(read_exactly(4), 'big'))
+                received.append(Protocol.unpack_envelope(aes_decrypt(frame, bytes(32)))[1])
+        except Exception:  # noqa: BLE001 - a corrupted stream: the test sees the missing messages
+            sock.shutdown(socket.SHUT_RDWR)  # so the senders aren't left waiting for it to read
+
+
+class TestPrekeyRequests(unittest.TestCase):
+    '''A PrekeyRequest from the server goes to the client's on_prekey_request, not into the queue.'''
+
+    def setUp(self) -> None:
+        self.receiver = Receiver(None, [])
+        self.requests: list[bytes] = []
+        self.receiver.on_prekey_request = self.requests.append
+        self.request = Protocol.encode('PrekeyRequest', peer_uid=HIGH_UID)
+
+    def test_a_request_from_the_server_is_handed_over(self):
+        self.assertTrue(self.receiver.handle_recieved_data(self.request, SERVER_UID))
+        self.assertEqual(self.requests, [self.request])
+        self.assertEqual(self.receiver.msg_queue, {})
+        self.assertEqual(self.receiver.messages_received, 0)
+
+    def test_a_request_with_nothing_to_hand_it_to_is_dropped(self):
+        self.receiver.on_prekey_request = None
+        self.assertTrue(self.receiver.handle_recieved_data(self.request, SERVER_UID))
+        self.assertEqual(self.receiver.msg_queue, {})
+
+    def test_a_request_from_another_user_is_not_handed_over(self):
+        # Only the server may ask: a user's message looking like one is queued like any other
+        self.receiver.handle_recieved_data(self.request, HIGH_UID)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.receiver.msg_queue, {HIGH_UID: [self.request]})
+
+    def test_other_messages_from_the_server_are_queued(self):
+        bundle = prekey_bundle(HIGH_UID)
+        self.receiver.handle_recieved_data(bundle, SERVER_UID)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.receiver.msg_queue, {SERVER_UID: [bundle]})
+
+    def test_the_client_answers_with_prekeys(self):
+        client = Client('127.0.0.1', 6174)
+        client.ec, client.IK, client.receiver = EC, EC.generate_key_pair(), self.receiver
+        answered = threading.Event()
+        sent: list[bytes] = []
+        client.send_data_to_server = lambda data: (sent.append(data), answered.set())  # type: ignore[method-assign]
+        self.receiver.on_prekey_request = client.answer_prekey_request
+
+        self.receiver.handle_recieved_data(self.request, SERVER_UID)
+        self.assertTrue(answered.wait(5))
+        answer = Protocol.decode(sent[0], EC, 'SharePrekeys')
+        self.assertEqual(answer['peer_uid'], HIGH_UID)
+        self.assertEqual(len(client.one_time_prekeys), 1)

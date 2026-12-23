@@ -8,13 +8,14 @@ server of the application.'''
 # Python Imports
 import socket
 import sqlite3
+import time
 from argparse import ArgumentParser
 from hashlib import pbkdf2_hmac
 from json import dump, load
 from os import path
 from secrets import choice, compare_digest, token_bytes
 from subprocess import PIPE, Popen
-from threading import Thread
+from threading import Lock, Thread
 
 # Local Imports
 from crypto.aes.aes import aes_decrypt, aes_encrypt
@@ -30,7 +31,10 @@ MAX_FRAME_SIZE: int = 1024 * 1024 * 101  # the client caps sends at 100 MB, plus
 
 # Which commands a client may send at each stage of its session
 PRE_LOGIN_COMMANDS: set[str] = {'RegisterUID', 'RegisterPassword', 'LoginUID', 'LoginPassword'}
-LOGGED_IN_COMMANDS: set[str] = {'QueryUID', 'SharePrekeyBundle', 'EstablishConnection'}
+LOGGED_IN_COMMANDS: set[str] = {'QueryUID', 'EstablishConnection', 'SharePrekeys'}
+# Each request makes the user asked spend about 0.15 s making keys (at P-521), so a user can only ask
+# the same person again once this long has passed, unless their last request was answered
+PREKEY_REQUEST_INTERVAL: float = 10.0  # seconds
 
 # The message log has a line per message, named for the client it's to or from:
 #     nurse-novel-chronic ──> LoginUID(uid=nurse-novel-chronic)    the client sent it to the server
@@ -93,7 +97,12 @@ class ServerSocket(Thread):
         self.shared_key: bytes = b''
         self.registered_this_session: bool
         self.comp_public_IK: bytes
-        self.comp_public_SPK: bytes
+        # Users waiting for this user's one-time prekeys: {their uid: time.monotonic() when they asked}.
+        # SharePrekeys is only passed on to someone in here, so this user can't send bundles to anyone
+        self.prekey_requests: dict[str, float] = {}
+        # Other users' threads pass messages on to this user while this one replies to them. Each message
+        # has to reach the socket whole, or the user reads part of one as the length of the next
+        self.send_lock: Lock = Lock()
 
     #####################################################################################
     # SERVER COMMAND METHODS
@@ -180,36 +189,62 @@ class ServerSocket(Thread):
         currently active clients.'''
         self.send_data(b'online' if data_dict['uid'] in self.server.online else b'offline')
 
-    def share_prekey_bundle_command(self, data_dict: dict) -> None:
-        '''Handles the SharePrekeyBundle command from the client.
-        Receives an encoded signing public key, a signature of that signing public key signed
-        with the client's identity public key, and a list of one time public keys. The server
-        also tests if the signature is valid.'''
-        self.encoded_SPK: bytes = data_dict['encoded_SPK']
-        self.signature: bytes = data_dict['signature']
-        self.OPKs: list[Point] = data_dict['OPKs']
-
-        if not self.ec.verify(self.signature, self.encoded_SPK, Point.decompress(self.comp_public_IK, self.ec)):
-            raise ProtocolError('Prekey Bundle Signature Invalid')
-
     def establish_connection_command(self, data_dict: dict) -> None:
-        '''Handles the EstablishConnection command from the client.
-        Receives a uid from the client (Alice), then uses it to look up the requested client's (Bob)
-        prekey bundle. The server then sends the prekey bundle back to the client with the command
-        X3DH, indicating that they are receiving a prekey bundle for use in a X3DH.'''
+        '''Handles EstablishConnection from Alice: she wants to start a chat with peer_uid (Bob).
 
+        1. Find Bob in self.server.online. If he's offline (or is Alice), print why and return, as now
+        2. If Bob's prekey_requests has Alice from less than PREKEY_REQUEST_INTERVAL ago, ignore this one
+        3. Otherwise record bob.prekey_requests[self.uid] = time.monotonic(), and send Bob a
+           PrekeyRequest with peer_uid = self.uid: bob.send_data(...), as relaying does'''
         requested: str = data_dict['peer_uid']
 
+        # 1: Bob has to be online to make prekeys
         bob: ServerSocket | None = self.server.online.get(requested)
-        if bob is None or not hasattr(bob, 'encoded_SPK'):
-            print(f'{requested} is offline or has not shared a prekey bundle')
+        if bob is None or bob is self:
+            print(f'{self.uid} asked to chat with {requested}, who is offline (or is them)')
             return
 
-        # Send bob's prekey bundle. The one-time prekey is optional in X3DH, so it is left out once they run out
-        bundle: dict = {'peer_uid': requested, 'IPK': bob.comp_public_IK, 'SPK': bob.encoded_SPK, 'signature': bob.signature}
-        if bob.OPKs:
-            bundle['OPK'] = bob.OPKs.pop()
-        self.send_data(Protocol.encode('PrekeyBundle', **bundle))
+        # 2: Each request makes Bob spend time making keys, so the same user can't ask again straight away
+        asked_at: float | None = bob.prekey_requests.get(self.uid)
+        if asked_at is not None and time.monotonic() - asked_at < PREKEY_REQUEST_INTERVAL:
+            print(f'{self.uid} asked {requested} for prekeys again too soon: ignored')
+            return
+
+        # 3: Note the request, so Bob's answer is only passed on to the user who asked
+        bob.prekey_requests[self.uid] = time.monotonic()
+        bob.send_data(Protocol.encode('PrekeyRequest', peer_uid=self.uid))
+
+    def share_prekeys_command(self, data_dict: dict) -> None:
+        '''Handles SharePrekeys from Bob: one-time prekeys he made for peer_uid (Alice).
+
+        1. Remove peer_uid from self.prekey_requests. If they weren't there, Alice never asked (or it was
+           already answered): ignore it
+        2. Check signature with Bob's identity key (self.comp_public_IK) over
+           Protocol.prekey_signed_data(self.ec, peer_uid, OPK, PQPK). If it fails, raise ProtocolError.
+           Alice checks it too: this only stops a bad bundle sooner
+        3. If Alice is still online, send her a PrekeyBundle: peer_uid = self.uid, IPK = self.comp_public_IK,
+           OPK, PQPK, signature'''
+        requester: str = data_dict['peer_uid']
+
+        # 1: Only pass on prekeys someone asked for. Ignored rather than refused: if Alice asked again
+        # before Bob answered, both of his answers arrive for one request, and he's done nothing wrong
+        if self.prekey_requests.pop(requester, None) is None:
+            print(f'{self.uid} sent prekeys {requester} did not ask for (or already has): ignored')
+            return
+
+        # 2: Check Bob signed them, for this requester. An honest client never sends a bad signature
+        signed_data: bytes = Protocol.prekey_signed_data(self.ec, requester, data_dict['OPK'], data_dict['PQPK'])
+        if not self.ec.verify(data_dict['signature'], signed_data, self.ec.decode_point(self.comp_public_IK)):
+            raise ProtocolError(f'Prekeys for {requester} are not signed with the identity key of {self.uid}')
+
+        # 3: Alice may have gone offline while Bob was making them
+        alice: ServerSocket | None = self.server.online.get(requester)
+        if alice is None:
+            print(f'{requester} went offline before {self.uid} shared their prekeys')
+            return
+        alice.send_data(Protocol.encode('PrekeyBundle', peer_uid=self.uid, IPK=self.comp_public_IK,
+                                        OPK=data_dict['OPK'], PQPK=data_dict['PQPK'],
+                                        signature=data_dict['signature']))
 
     def handle_server_data(self, data: bytes) -> None:
         '''Handles all of the logic for server tasks'''
@@ -243,11 +278,11 @@ class ServerSocket(Thread):
             case 'QueryUID':  # client is aksing the server is a uid (another client) is online
                 self.query_uid_command(data_dict)
 
-            case 'SharePrekeyBundle':  # client is sharing their prekey bundle
-                self.share_prekey_bundle_command(data_dict)
-
-            case 'EstablishConnection':
+            case 'EstablishConnection':  # client (Alice) wants to start a chat
                 self.establish_connection_command(data_dict)
+
+            case 'SharePrekeys':  # client (Bob) is answering a PrekeyRequest
+                self.share_prekeys_command(data_dict)
 
             case _:
                 raise ProtocolError(f"Invalid Command Given: {data_dict['cmd']}")
@@ -265,7 +300,8 @@ class ServerSocket(Thread):
         encrypted_data: bytes = aes_encrypt(envelope, self.shared_key) if self.shared_key else envelope
 
         data_length: bytes = len(encrypted_data).to_bytes(4, 'big')
-        self.sock.sendall(data_length + encrypted_data)
+        with self.send_lock:
+            self.sock.sendall(data_length + encrypted_data)
 
     #####################################################################################
     # RECEIVING DATA METHODS

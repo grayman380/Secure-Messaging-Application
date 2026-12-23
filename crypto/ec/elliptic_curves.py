@@ -122,9 +122,12 @@ class Point:
             return False
 
         if not isinstance(other, Point):
-            raise NotImplementedError
+            return NotImplemented
         
         return (self.x == other.x) and (self.y == other.y) and (self.curve == other.curve)
+
+    def __repr__(self) -> str:
+        return f'Point(x={self.x}, y={self.y}, curve={self.curve.name})'
 
     def __hash__(self) -> int:
         # Points that are equal must hash the same. Curves are equal when their names are (EllipticCurve.__eq__),

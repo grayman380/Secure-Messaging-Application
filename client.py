@@ -21,22 +21,23 @@ from argparse import ArgumentParser
 from collections.abc import Callable
 from hashlib import pbkdf2_hmac
 from secrets import compare_digest, token_bytes
+from threading import Lock, Thread
 
 # Local Imports
-from connections import Connection, Peer
+from connections import Connection, OneTimePrekeys, Peer, make_one_time_prekeys
+from crypto import kem
 from crypto.aes.aes import aes_encrypt
 from crypto.ec.elliptic_curves import EllipticCurve, EllipticCurveKeys, Point
 from crypto.helpful_functions import int_to_bytes
 from crypto.server_words import server_fingerprint, words_from_fingerprint
 from paths import identity_keys_dir, load_settings, save_setting
-from protocol import Protocol
+from protocol import Protocol, ProtocolError
 from receiver import Receiver
 
 # Global Variables
 SERVER_UID: str = Protocol.SERVER_UID
 NOT_REGISTERED_HERE: str = ("That unique ID hasn't been registered on this computer. "
                             'You can only log in on the computer you registered on.')
-NO_OF_OKs: int = 20
 SERVER_RESPONSE_TIMEOUT: float = 30.0  # seconds to wait for the server to answer a request
 CONNECT_TIMEOUT: float = 10.0
 DEFAULT_PORT: int = 6174
@@ -98,6 +99,12 @@ class Client:
         self.sock: socket.socket | None = None
         self.server_fingerprint: bytes = b''  # set by connect(): see crypto/server_words.py
         self.server_words: list[str] = []
+        # The private halves of prekeys this user made for chats others have asked to start. Shared with
+        # every connection, so only ever changed in place: see connections.OneTimePrekeys
+        self.one_time_prekeys: dict[bytes, OneTimePrekeys] = {}
+        # Held while writing a message to the socket. The UI, the prekey thread and every connection send
+        # from their own threads, and each message has to reach the socket whole
+        self.send_lock: Lock = Lock()
 
     def connect(self, on_disconnect: Callable[[], None] | None = None) -> None:
         '''Connects to the server, starts receiving, and performs the initial key exchange.
@@ -127,6 +134,7 @@ class Client:
             raise ClientError(f'Could not set up a secure connection with the server ({error}).') from error
         self.receiver.shared_key = self.shared_key
         self.receiver.on_disconnect = on_disconnect
+        self.receiver.on_prekey_request = self.answer_prekey_request
 
     #####################################################################################
     # CHECKING THE SERVER'S IDENTITY
@@ -166,6 +174,7 @@ class Client:
         self.shared_key = b''
         self.server_fingerprint = b''
         self.server_words = []
+        self.one_time_prekeys.clear()  # made for the last server's users
 
     def close(self) -> None:
         '''Ends every conversation and disconnects from the server.'''
@@ -217,7 +226,8 @@ class Client:
 
         data_length: bytes = len(encrypted_data).to_bytes(4, 'big')
         try:
-            self.sock.sendall(data_length + encrypted_data)
+            with self.send_lock:
+                self.sock.sendall(data_length + encrypted_data)
         except OSError as error:
             raise ClientError('Lost connection to the server.') from error
 
@@ -266,7 +276,7 @@ class Client:
 
         self.uid = uid
         self.registered_this_session = False
-        self.generate_and_send_prekeys_to_server()
+        self.load_identity_key()
 
     def register(self, password: str) -> str:
         '''Registers a new account with the given password. Returns the unique ID the
@@ -295,7 +305,7 @@ class Client:
 
         self.uid = uid
         self.registered_this_session = True
-        self.generate_and_send_prekeys_to_server()
+        self.load_identity_key()
         return uid
 
     #####################################################################################
@@ -312,8 +322,8 @@ class Client:
         to set up the secure session; until then nothing has been sent.'''
         return Connection(
             self.uid, self.sock, self.receiver, peer,
-            self.shared_key, self.ec, self.IK, self.SPK, self.OKs, self.connections,
-            display=display
+            self.shared_key, self.ec, self.IK, self.one_time_prekeys, self.connections,
+            display=display, send_lock=self.send_lock
         )
 
     #####################################################################################
@@ -355,25 +365,50 @@ class Client:
         dh_output: bytes = self.ec.encode_point(ephemeral_keys.private * public_eks)
         self.shared_key: bytes = pbkdf2_hmac('sha3_256', dh_output, bytes(16), 100000)  # 256 bit key
 
-    def generate_and_send_prekeys_to_server(self):
-        '''Generates and sends the user's IK (Identity Public Key), SPK (Signed Prekey Key),
-        Sig (Prekey signature), and OPKs (One-time prekeys). Only generates IK if the
-        user has registered this session.
-        '''
-        # Load IK from file
+    def load_identity_key(self) -> None:
+        '''Loads the user's identity key for the server's curve from their identity keys file.'''
         with open(self.identity_key_path(self.uid), 'r') as file:
             key_from_file = json.load(file)[self.curve_name]
         self.IK: EllipticCurveKeys = EllipticCurveKeys(key_from_file['CompressedPublic'],
                                                        key_from_file['Private'], self.ec)
 
-        # Generat the rest of the prekeys
-        self.SPK: EllipticCurveKeys = self.ec.generate_key_pair()
-        self.Sig: bytes = self.ec.sign(self.SPK.compressed_public_key_as_bytes(), self.IK.private)
-        self.OKs = [self.ec.generate_key_pair() for _ in range(NO_OF_OKs)]
+    def answer_prekey_request(self, data: bytes) -> None:
+        '''Called by the receiver, on its own thread, with a PrekeyRequest from the server: someone (peer_uid)
+        wants to start a chat with this user. Making the keys takes about 0.15 s at P-521 and the receiver
+        has to keep receiving, so do the rest on a new daemon thread:
 
-        # Send the prekey bundle
-        self.send_data_to_server(Protocol.encode('SharePrekeyBundle', encoded_SPK=self.ec.encode_point(self.SPK.public),
-                                                 signature=self.Sig, OPKs=[ok.public for ok in self.OKs]))
+        1. Protocol.decode(data, self.ec, 'PrekeyRequest'). If it's invalid, ignore it
+        2. keys, signature = make_one_time_prekeys(self.ec, self.IK, peer_uid)
+        3. Remove any older entry made for the same peer_uid (they asked again, so it won't be used), then
+           self.one_time_prekeys[kem.key_id(keys.PQPK[0])] = keys
+        4. Send SharePrekeys: peer_uid, OPK (compressed), PQPK (the ek) and signature'''
+        Thread(target=self._answer_prekey_request, args=(data,), daemon=True).start()
+
+    def _answer_prekey_request(self, data: bytes) -> None:
+        # 1: Decode the request. An invalid one is ignored: there's no one to tell
+        try:
+            data_dict: dict = Protocol.decode(data, self.ec, 'PrekeyRequest')
+        except ProtocolError:
+            return
+        peer_uid: str = data_dict['peer_uid']
+
+        # 2: Make one time prekeys
+        keys, signature = make_one_time_prekeys(self.ec, self.IK, peer_uid)
+
+        # 3: They asked again, so older prekeys made for them won't be used. A connection's bob_x3dh may
+        # remove entries at the same time, so look through a copy
+        for prekey_id, old_keys in list(self.one_time_prekeys.items()):
+            if old_keys.peer_uid == peer_uid:
+                self.one_time_prekeys.pop(prekey_id, None)
+        self.one_time_prekeys[kem.key_id(keys.PQPK[0])] = keys
+
+        # 4: Send them to the server, which passes them on to peer_uid along with this user's IK
+        try:
+            self.send_data_to_server(Protocol.encode('SharePrekeys', peer_uid=peer_uid,
+                                                     OPK=self.ec.encode_point(keys.OPK.public),
+                                                     PQPK=keys.PQPK[0], signature=signature))
+        except ClientError:  # the connection dropped: the receiver reports that
+            return
 
 
 if __name__ == '__main__':

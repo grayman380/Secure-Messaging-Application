@@ -8,6 +8,7 @@ import unittest
 from base64 import b64encode
 from secrets import token_bytes
 
+from crypto import kem
 from crypto.ec.elliptic_curves import EllipticCurve
 
 # Local Imports
@@ -32,6 +33,10 @@ class TestProtocol(unittest.TestCase):
         for name in Protocol.SUPPORTED_CURVES:
             ec = EllipticCurve(name)
             cls.public_iks[name] = ec.encode_point(ec.generate_key_pair().public)
+        cls.kem = kem.for_curve('P-256')
+        cls.kem_ek, _ = cls.kem.keygen()
+        cls.kem_c = token_bytes(cls.kem.ciphertext_size)  # only its length is checked
+        cls.init_kem = {'prekey_id': kem.key_id(cls.kem_ek), 'KEM_ciphertext': cls.kem_c}  # X3DHInit's KEM fields
 
     def round_trip(self, cmd: str, ec=None, **fields) -> dict:
         decoded = Protocol.decode(Protocol.encode(cmd, **fields), ec)
@@ -54,15 +59,14 @@ class TestProtocol(unittest.TestCase):
         self.round_trip('LoginUID', uid='maple-orbit-tunnel')
         self.round_trip('LoginPassword', password='correct horse battery staple ✓')
         self.round_trip('QueryUID', uid='maple-orbit-tunnel')
-        self.round_trip('SharePrekeyBundle', ec, encoded_SPK=ec.encode_point(keys.public), signature=sig,
-                        OPKs=[ec.generate_key_pair().public for _ in range(5)])
         self.round_trip('EstablishConnection', peer_uid='maple-orbit-tunnel')
+        self.round_trip('PrekeyRequest', peer_uid='maple-orbit-tunnel')
+        self.round_trip('SharePrekeys', ec, peer_uid='maple-orbit-tunnel', OPK=ec.encode_point(self.other.public),
+                        PQPK=self.kem_ek, signature=sig)
         self.round_trip('PrekeyBundle', ec, peer_uid='maple-orbit-tunnel', IPK=ec.encode_point(keys.public),
-                        SPK=ec.encode_point(self.other.public), signature=sig, OPK=keys.public)
-        self.round_trip('PrekeyBundle', ec, peer_uid='maple-orbit-tunnel', IPK=ec.encode_point(keys.public),  # OPK is optional
-                        SPK=ec.encode_point(self.other.public), signature=sig)
+                        OPK=ec.encode_point(self.other.public), PQPK=self.kem_ek, signature=sig)
         self.round_trip('X3DHInit', ec, IPKa=keys.public, EPKa=self.other.public,
-                        ciphertext=token_bytes(100), OPKb=keys.public)
+                        ciphertext=token_bytes(100), **self.init_kem)
 
     def test_every_supported_curve(self):
         for name in Protocol.SUPPORTED_CURVES:
@@ -101,7 +105,8 @@ class TestProtocol(unittest.TestCase):
         for bad in (good[:-1], b'\x04' + good[1:], not_on_curve):
             with self.subTest(point=bad), self.assertRaises(ProtocolError):
                 Protocol.decode(self.raw({'cmd': 'PrekeyBundle', 'peer_uid': 'maple-orbit-tunnel', 'IPK': b64encode(bad).decode(),
-                                          'SPK': b64encode(good).decode(),
+                                          'OPK': b64encode(good).decode(),
+                                          'PQPK': b64encode(self.kem_ek).decode(),
                                           'signature': b64encode(self.signature).decode()}), self.ec)
 
     def test_schema_violations_rejected(self):
@@ -142,10 +147,6 @@ class TestProtocol(unittest.TestCase):
             Protocol.decode(Protocol.encode('ServerHello', server_keys={'P-256': self.public_iks['P-256']},
                                             public_EKs=self.keys.public, document=token_bytes(32),
                                             signature=self.signature), self.ec)
-        with self.assertRaises(ProtocolError):  # too many one-time prekeys
-            Protocol.decode(Protocol.encode('SharePrekeyBundle', encoded_SPK=self.ec.encode_point(self.keys.public),
-                                            signature=self.signature,
-                                            OPKs=[self.keys.public] * (Protocol.MAX_OPKS + 1)), self.ec)
 
     def test_malformed_json_rejected(self):
         for data in (b'', b'{', b'\xff\xfe', b'{"cmd": NaN}', b'[' * 100_000,
@@ -161,9 +162,72 @@ class TestProtocol(unittest.TestCase):
             Protocol.decode(data, expected='ServerHello')
 
     def test_points_need_a_curve(self):
-        data = Protocol.encode('X3DHInit', IPKa=self.keys.public, EPKa=self.keys.public, ciphertext=b'x')
+        data = Protocol.encode('X3DHInit', IPKa=self.keys.public, EPKa=self.keys.public, ciphertext=b'x', **self.init_kem)
         with self.assertRaises(ProtocolError):
             Protocol.decode(data)  # no ec given and the message doesn't name one
+
+    #####################################################################################
+    # KEM FIELDS
+    def share_prekeys(self, **changed) -> dict:
+        '''A SharePrekeys as JSON, with the fields in changed replaced (already in their JSON form).'''
+        message = json.loads(Protocol.encode('SharePrekeys', peer_uid='maple-orbit-tunnel',
+                                             OPK=self.ec.encode_point(self.other.public), PQPK=self.kem_ek,
+                                             signature=self.signature))
+        return {**message, **changed}
+
+    def test_kem_public_keys_are_checked(self):
+        b64 = lambda data: b64encode(data).decode()
+        too_big = bytearray(self.kem_ek)
+        too_big[0], too_big[1] = 0xFF, too_big[1] | 0x0F  # an ML-KEM coefficient of 4095, not below q
+        p384_ek, _ = kem.for_curve('P-384').keygen()
+        for description, ek in {'one byte short': b64(self.kem_ek[:-1]), 'one byte long': b64(self.kem_ek + b'\x00'),
+                                'another level': b64(p384_ek), 'fails the ML-KEM check': b64(bytes(too_big)),
+                                'not base64': '!!', 'not a string': 12}.items():
+            with self.subTest(description), self.assertRaises(ProtocolError):
+                Protocol.decode(self.raw(self.share_prekeys(PQPK=ek)), self.ec)
+
+    def test_kem_ciphertexts_are_checked(self):
+        message = json.loads(Protocol.encode('X3DHInit', IPKa=self.keys.public, EPKa=self.keys.public,
+                                             ciphertext=b'x', **self.init_kem))
+        for description, c in {'one byte short': b64encode(self.kem_c[:-1]).decode(),
+                               'one byte long': b64encode(self.kem_c + b'\x00').decode(),
+                               'not base64': '!!', 'not a string': None}.items():
+            with self.subTest(description), self.assertRaises(ProtocolError):
+                Protocol.decode(self.raw({**message, 'KEM_ciphertext': c}), self.ec)
+        with self.assertRaises(ProtocolError):  # the id is a SHA3-256 hash
+            Protocol.decode(self.raw({**message, 'prekey_id': b64encode(bytes(31)).decode()}), self.ec)
+
+    def test_prekey_signed_data(self):
+        opk: bytes = self.ec.encode_point(self.other.public)
+        uid, name = b'maple-orbit-tunnel', b'P-256'
+        signed = Protocol.prekey_signed_data(self.ec, 'maple-orbit-tunnel', opk, self.kem_ek)
+        self.assertEqual(signed, bytes([len(uid)]) + uid + bytes([len(name)]) + name + opk
+                         + self.kem.signed_data(self.kem_ek))
+
+        other_ek, _ = self.kem.keygen()
+        p384 = EllipticCurve('P-384')
+        for description, different in {
+                'another requester': Protocol.prekey_signed_data(self.ec, 'garden-castle-ocean', opk, self.kem_ek),
+                'another OPK': Protocol.prekey_signed_data(self.ec, 'maple-orbit-tunnel',
+                                                           self.ec.encode_point(self.keys.public), self.kem_ek),
+                'another PQPK': Protocol.prekey_signed_data(self.ec, 'maple-orbit-tunnel', opk, other_ek),
+                'another curve': Protocol.prekey_signed_data(p384, 'maple-orbit-tunnel',
+                                                             p384.encode_point(p384.generate_key_pair().public),
+                                                             kem.for_curve('P-384').keygen()[0])}.items():
+            with self.subTest(description):
+                self.assertNotEqual(different, signed)
+
+    def test_the_largest_messages_fit(self):
+        ec, hybrid = EllipticCurve('P-521'), kem.for_curve('P-521')
+        keys = ec.generate_key_pair()
+        ek, _ = hybrid.keygen()
+        signature = ec.sign(b'prekeys', keys.private)
+        for data in (Protocol.encode('PrekeyBundle', peer_uid='maple-orbit-tunnel', IPK=ec.encode_point(keys.public),
+                                     OPK=ec.encode_point(keys.public), PQPK=ek, signature=signature),
+                     Protocol.encode('X3DHInit', IPKa=keys.public, EPKa=keys.public, ciphertext=bytes(4096),
+                                     prekey_id=kem.key_id(ek), KEM_ciphertext=bytes(hybrid.ciphertext_size))):
+            self.assertLessEqual(len(data), Protocol.MAX_MESSAGE_SIZE)
+            Protocol.decode(data, ec)
 
     def test_encode_rejects_bad_input(self):
         with self.assertRaises(ProtocolError):
@@ -173,7 +237,10 @@ class TestProtocol(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             Protocol.encode('LoginPassword', password=b'bytes not str')
         with self.assertRaises(ProtocolError):
-            Protocol.encode('X3DHInit', IPKa=(1, 2, 3), EPKa=self.keys.public, ciphertext=b'')
+            Protocol.encode('X3DHInit', IPKa=(1, 2, 3), EPKa=self.keys.public, ciphertext=b'', **self.init_kem)
+        with self.assertRaises(ProtocolError):
+            Protocol.encode('SharePrekeys', peer_uid='maple-orbit-tunnel', OPK=self.ec.encode_point(self.other.public),
+                            PQPK='not bytes', signature=self.signature)
 
     def test_envelope_rejects_bad_input(self):
         for data in (b'', b'\x00payload',  # no uid

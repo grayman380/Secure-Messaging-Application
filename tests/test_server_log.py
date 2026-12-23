@@ -27,11 +27,14 @@ class TestDescribe(unittest.TestCase):
         self.assertEqual(Protocol.describe(Protocol.encode('LoginUID', uid='spot-zero-window')),
                          'LoginUID(uid=spot-zero-window)')
         self.assertEqual(Protocol.describe(Protocol.encode('RegisterUID')), 'RegisterUID()')
-        self.assertEqual(Protocol.describe(Protocol.encode('SharePrekeyBundle', encoded_SPK=EC.encode_point(KEYS.public),
-                                                           signature=EC.sign(b'spk', KEYS.private), OPKs=[KEYS.public] * 3)),
-                         'SharePrekeyBundle(encoded_SPK=<key>, signature=<signature>, OPKs=<3 keys>)')
-        self.assertEqual(Protocol.describe(Protocol.encode('X3DHInit', IPKa=KEYS.public, EPKa=KEYS.public, ciphertext=bytes(40))),
-                         'X3DHInit(IPKa=<key>, EPKa=<key>, ciphertext=<40 bytes>)')  # the optional OPKb is left out
+        self.assertEqual(Protocol.describe(Protocol.encode('SharePrekeys', peer_uid='spot-zero-window',
+                                                           OPK=EC.encode_point(KEYS.public), PQPK=bytes(100),
+                                                           signature=EC.sign(b'prekeys', KEYS.private))),
+                         'SharePrekeys(peer_uid=spot-zero-window, OPK=<key>, PQPK=<key>, signature=<signature>)')
+        self.assertEqual(Protocol.describe(Protocol.encode('X3DHInit', IPKa=KEYS.public, EPKa=KEYS.public, ciphertext=bytes(40),
+                                                           prekey_id=bytes(32), KEM_ciphertext=bytes(5201))),
+                         'X3DHInit(IPKa=<key>, EPKa=<key>, ciphertext=<40 bytes>, prekey_id=<32 bytes>, '
+                         'KEM_ciphertext=<5,201 bytes>)')
 
     def test_every_command_has_a_summary(self):
         for cmd, schema in Protocol.SCHEMAS.items():

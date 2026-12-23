@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from functools import cache
 
 # Local Imports
+from crypto import kem
 from crypto.ec.elliptic_curves import EllipticCurve, Point
 from crypto.server_words import load_words, word_set
 
@@ -53,6 +54,8 @@ class Field:
         'point'             an (x, y) tuple of ints lying on the curve
         'point_list'        a list of at most max_len points
         'curve_bytes_map'   {curve name: compressed point on that curve} for every supported curve
+        'kem_public'        a HybridKem encapsulation key for the curve's level (see crypto/kem.py)
+        'kem_ciphertext'    a HybridKem ciphertext for the curve's level
     '''
     kind: str
     required: bool = True
@@ -83,8 +86,7 @@ class Protocol:
     SUPPORTED_CURVES: tuple[str, ...] = ('P-224', 'P-256', 'P-384', 'P-521')
     DEFAULT_CURVE: str = 'P-521'  # the strongest: a server uses it unless started with another
 
-    MAX_MESSAGE_SIZE: int = 64 * 1024  # control messages are small; refuse anything bigger before parsing
-    MAX_OPKS: int = 100
+    MAX_MESSAGE_SIZE: int = 128 * 1024  # control messages are small; refuse anything bigger before parsing
 
     _HEX_COORDINATE = re.compile(r'[0-9a-f]{1,140}')  # 521-bit coordinates are at most 131 hex digits
 
@@ -126,28 +128,40 @@ class Protocol:
         'QueryUID': {
             'uid': Field('uid'),
         },
-        'SharePrekeyBundle': {
-            'encoded_SPK': Field('compressed_point'),
-            'signature': Field('signature'),
-            'OPKs': Field('point_list', max_len=MAX_OPKS),
-        },
+        # Starting a chat. Bob is always online when Alice starts one, so instead of leaving keys with the
+        # server, he makes one-time prekeys for each chat when asked:
+        #   Alice -> server   EstablishConnection   Alice wants to chat with peer_uid (Bob)
+        #   server -> Bob     PrekeyRequest         peer_uid (Alice) wants to chat
+        #   Bob -> server     SharePrekeys          one-time prekeys made just for peer_uid (Alice)
+        #   server -> Alice   PrekeyBundle          those prekeys, with Bob's identity key added
+        #   Alice -> Bob      X3DHInit              relayed by the server
         'EstablishConnection': {
             'peer_uid': Field('uid'),
         },
-        # Server -> Alice: Bob's prekey bundle. peer_uid is Bob, so Alice can tell which request it answers
+        'PrekeyRequest': {
+            'peer_uid': Field('uid'),
+        },
+        # signature is IK_B's over prekey_signed_data(), so the keys only fit the chat they were made for
+        'SharePrekeys': {
+            'peer_uid': Field('uid'),
+            'OPK': Field('compressed_point'),
+            'PQPK': Field('kem_public'),
+            'signature': Field('signature'),
+        },
+        # peer_uid is Bob, so Alice can tell which request it answers
         'PrekeyBundle': {
             'peer_uid': Field('uid'),
             'IPK': Field('compressed_point'),
-            'SPK': Field('compressed_point'),
+            'OPK': Field('compressed_point'),
+            'PQPK': Field('kem_public'),
             'signature': Field('signature'),
-            'OPK': Field('point', required=False),
         },
-        # Alice -> Bob (relayed by the server): X3DH initial message
         'X3DHInit': {
             'IPKa': Field('point'),
             'EPKa': Field('point'),
-            'ciphertext': Field('bytes', max_len=4096),
-            'OPKb': Field('point', required=False),
+            'ciphertext': Field('bytes', max_len=4096),  # the first message, encrypted with the double ratchet
+            'prekey_id': Field('bytes', length=kem.KEY_ID_BYTES),  # kem.key_id(PQPK): which of Bob's prekeys
+            'KEM_ciphertext': Field('kem_ciphertext'),
         },
     }
 
@@ -236,6 +250,21 @@ class Protocol:
         return (document + len(curve_name).to_bytes(1, 'big') + curve_name
                 + ec.encode_point(client_ephemeral_public) + ec.encode_point(server_ephemeral_public))
 
+    @staticmethod
+    def prekey_signed_data(ec: EllipticCurve, requester_uid: str, opk: bytes, pqpk: bytes) -> bytes:
+        '''What Bob signs in SharePrekeys, and Alice checks the signature in PrekeyBundle against.
+
+        In order: requester_uid (Alice's: one byte giving its length, then the uid in ASCII), the curve's
+        name the same way, opk (the compressed point, a fixed length for the curve), then
+        kem.for_curve(ec.name).signed_data(pqpk) (which starts with the KEM's name and its length).
+
+        One signature covers both keys, so neither can be swapped on its own. Alice's uid ties them to the
+        one chat they were made for: the server can't give keys Bob made for Carol to Alice.'''
+        uid_and_length = len(requester_uid).to_bytes(1) + requester_uid.encode()
+        curve_and_length = len(ec.name.encode()).to_bytes(1) + ec.name.encode()
+        kem_doc = kem.for_curve(ec.name).signed_data(pqpk)
+        return uid_and_length + curve_and_length + opk + kem_doc
+
     #####################################################################################
     # DESCRIBING MESSAGES (FOR LOGS)
     _LOGGABLE_NAME = re.compile(r'[a-z0-9-]{1,64}|P-\d{3}')  # uids and curve names: nothing that could mess up a terminal
@@ -272,7 +301,7 @@ class Protocol:
                 return value if isinstance(value, str) and cls._LOGGABLE_NAME.fullmatch(value) else '<invalid>'
             case 'str':
                 return f'<{len(value)} characters>' if isinstance(value, str) else '<invalid>'
-            case 'bytes':
+            case 'bytes' | 'kem_ciphertext':
                 try:
                     return f'<{len(b64decode(value, validate=True)):,} bytes>'
                 except (TypeError, ValueError):
@@ -281,10 +310,10 @@ class Protocol:
                 return '<signature>'
             case 'point' | 'compressed_point':
                 return '<key>'
-            case 'point_list':
-                return f'<{len(value)} keys>' if isinstance(value, list) else '<invalid>'
             case 'curve_bytes_map':
                 return f'<{len(value)} keys>' if isinstance(value, dict) else '<invalid>'
+            case 'kem_public':
+                return '<key>'
         return '<…>'
 
     #####################################################################################
@@ -389,7 +418,7 @@ class Protocol:
                 if not isinstance(value, str):
                     raise ProtocolError(f"'{name}' must be a str")
                 return value
-            case 'bytes' | 'signature' | 'compressed_point':
+            case 'bytes' | 'signature' | 'compressed_point' | 'kem_public' | 'kem_ciphertext':
                 return cls._encode_bytes(name, value)
             case 'point':
                 return cls._encode_point(name, value)
@@ -442,11 +471,7 @@ class Protocol:
                 return raw
 
             case 'signature':
-                ec = cls._require_curve(name, ec)
-                raw = cls._decode_bytes(name, value)
-                if len(raw) != ec.signature_size:
-                    raise ProtocolError(f"'{name}' must be {ec.signature_size} bytes")
-                return raw
+                return cls._decode_signature(name, value, cls._require_curve(name, ec))
 
             case 'compressed_point':
                 return cls._decode_compressed_point(name, value, cls._require_curve(name, ec))
@@ -467,6 +492,13 @@ class Protocol:
                     raise ProtocolError(f"'{name}' must map exactly these curves: {', '.join(cls.SUPPORTED_CURVES)}")
                 return {curve: cls._decode_compressed_point(f'{name}[{curve}]', raw, cls._curve(curve))
                         for curve, raw in value.items()}
+
+            case 'kem_public':
+                return cls._decode_kem_public(name, value, cls._require_curve(name, ec))
+
+            case 'kem_ciphertext':
+                return cls._decode_kem_ciphertext(name, value, cls._require_curve(name, ec))
+
 
         raise ProtocolError(f"Unknown field kind '{spec.kind}'")  # a bug in SCHEMAS
 
@@ -534,3 +566,36 @@ class Protocol:
         except Exception as error:
             raise ProtocolError(f"'{name}' is not a compressed point on {ec.name}") from error
         return raw
+
+    @classmethod
+    def _decode_signature(cls, name: str, value, ec: EllipticCurve):
+        '''Decodes the base64, checks if the signature size is correct, and then returns the
+        decoded signature.'''
+        signature = cls._decode_bytes(name, value)
+
+        if len(signature) != ec.signature_size:
+            raise ProtocolError(f"'{name}' must be {ec.signature_size} bytes")
+        
+        return signature
+
+    @classmethod
+    def _decode_kem_public(cls, name: str, value, ec: EllipticCurve) -> bytes:
+        '''Decodes the base64, and checks it with kem.for_curve(ec.name).check_encapsulation_key: the
+        KEM's version of checking a point is on the curve. Returns the bytes.'''
+        ek: bytes = cls._decode_bytes(name, value)
+
+        if not kem.for_curve(ec.name).check_encapsulation_key(ek):
+            raise ProtocolError(f"'{name}' is not a valid encapsulation key.")
+
+        return ek
+
+    @classmethod
+    def _decode_kem_ciphertext(cls, name: str, value, ec: EllipticCurve) -> bytes:
+        '''Decodes the base64, and checks it's exactly the ciphertext size for ec's level.'''
+        ciphertext: bytes = cls._decode_bytes(name, value)
+
+        required_ciphertext_size = kem.for_curve(ec.name).ciphertext_size
+        if len(ciphertext) != required_ciphertext_size:
+            raise ProtocolError(f"'{name}' is not the correct length. {len(ciphertext)} != {required_ciphertext_size}")
+
+        return ciphertext

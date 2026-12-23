@@ -7,16 +7,13 @@ outlined by the signal protocol. Users will create an instance
 of this class to keep perfect forward and backward secrecy in
 the event a key gets comprimised.'''
 
-# Python Imports
-from hashlib import pbkdf2_hmac
-
 # Local Imports
+from crypto import kdf
 from crypto.aes.aes import aes_decrypt, aes_encrypt
 from crypto.ec.elliptic_curves import (
     EllipticCurve,
     EllipticCurveKeys,
     Point,
-    finite,
 )
 from crypto.helpful_functions import bytes_to_int, int_to_bytes
 
@@ -61,11 +58,14 @@ class DoubleRatchet:
     def __init__(self,
                  ec: EllipticCurve,
                  shared_secret: bytes,
+                 associated_data: bytes,
                  received_dh_key: Point | None = None,
                  sending_dh_key_pair: EllipticCurveKeys | None = None) -> None:
         '''Sets up one side of a session. Alice starts the chat with Bob; Bob may be offline at the time.
 
-        Before this, both sides have run X3DH, which gives them the same 32-byte shared_secret. Alice did it
+        Before this, both sides have run X3DH, which gives them the same 32-byte shared_secret and the same
+        associated_data, AD = Encode(IK_A) || Encode(IK_B). AD is authenticated with every message, as part
+        of ENCRYPT(mk, plaintext, AD || header), so the session is tied to both identities. Alice did it
         with the keys Bob published to the server, so she already has one of Bob's public keys. That key is
         Bob's first ratchet key: Alice is given its public half, and Bob uses the key pair it came from.
 
@@ -82,7 +82,8 @@ class DoubleRatchet:
             raise ValueError('Must give ONE OF received_dh_key or sending_dh_key_pair, not both.')
 
         self.ec: EllipticCurve = ec
-        self.kdf_name: str = 'sha512'
+        self.associated_data: bytes = associated_data
+        self.kdf_rk_info: bytes = kdf.ratchet_info(ec.name)
 
         # Set differently for Alice and Bob, below
         self.received_dh_key: Point | None = None    # the other side's current ratchet public key (DHr)
@@ -116,29 +117,24 @@ class DoubleRatchet:
         self.skipped_messages: dict[tuple[bytes, int], bytes] = {}
 
     def update_root_ratchet(self, dh_pair: EllipticCurveKeys, dh_pub: Point) -> tuple[bytes, bytes]:
-        '''Updates the root key with the output of a DH exchange.'''
-        # Perform DH exchange
-        output_point: Point = finite(dh_pair.private * dh_pub)
-        dh_output: bytes = int_to_bytes(output_point.compress())
-
-        # Feed into kdf with root_key and return the root key and the chain key
-        kdf_output: bytes = pbkdf2_hmac(self.kdf_name, self.root_key, dh_output, 1, 64)
-        return kdf_output[:32], kdf_output[32:]
+        '''KDF_RK(rk, DH(dh_pair, dh_pub)): returns the new root key and a new chain key.'''
+        dh_output: bytes = self.ec.encode_point(dh_pair.private * dh_pub)  # fixed length for the curve
+        return kdf.kdf_rk(self.root_key, dh_output, self.kdf_rk_info)
 
     def update_send_ratchet(self) -> bytes:
-        '''Updates and returns the send chain key and the message key that was generated.'''
-        '''Takes some secret to use as a salt while hashing the last
-        used kdf key. This secret is the output of the diffie-hellman ratchet.
-        Saves the next key for the kdf, returns the next output key'''
-        kdf_output = pbkdf2_hmac(self.kdf_name, self.send_chain_key, b'', 1, 64)
-        self.send_chain_key = kdf_output[:32]
-        return kdf_output[32:]
+        '''A symmetric-key ratchet step on the sending chain (KDF_CK). Returns the message key.'''
+        self.send_chain_key, message_key = kdf.kdf_ck(self.send_chain_key)
+        return message_key
 
     def update_receive_ratchet(self) -> bytes:
-        '''Updates and returns the send chain key and the message key that was generated.'''
-        kdf_output = pbkdf2_hmac(self.kdf_name, self.receive_chain_key, b'', 1, 64)
-        self.receive_chain_key = kdf_output[:32]
-        return kdf_output[32:]
+        '''A symmetric-key ratchet step on the receiving chain (KDF_CK). Returns the message key.'''
+        self.receive_chain_key, message_key = kdf.kdf_ck(self.receive_chain_key)
+        return message_key
+
+    def concat(self, header_bytes: bytes) -> bytes:
+        '''CONCAT(AD, header). Both have a fixed length for the curve, so the result can only be split one
+        way and no length needs to go in front (Double Ratchet spec, section 3.1).'''
+        return self.associated_data + header_bytes
 
     def ratchet_encrypt(self, plaintext: bytes) -> bytes:
         '''This function performs a symmetric-key ratchet step, then encrypts the
@@ -148,7 +144,8 @@ class DoubleRatchet:
         header: Header = Header(self.sending_dh_key_pair.compressed_public_key_as_bytes(),
                                 self.num_msgs_prev_chain, self.sending_msg_num)
         self.sending_msg_num += 1
-        return header.pack_into_bytes() + aes_encrypt(plaintext, msg_key)
+        header_bytes: bytes = header.pack_into_bytes()
+        return header_bytes + aes_encrypt(plaintext, msg_key, aad=self.concat(header_bytes))
 
     def try_skipped_message_keys(self, header: Header, ciphertext: bytes):
         '''Tests to see if this is a skipped message that's been previously recorded.'''
@@ -158,7 +155,7 @@ class DoubleRatchet:
         # This is a skipped message
         msg_key: bytes = self.skipped_messages[(header.sender_dh_key, header.msg_num)]
         del self.skipped_messages[(header.sender_dh_key, header.msg_num)]
-        return aes_decrypt(ciphertext, msg_key)
+        return aes_decrypt(ciphertext, msg_key, aad=self.concat(header.pack_into_bytes()))
 
     def skip_message_keys(self, limit: int):
         if self.receiving_msg_num + MAX_SKIP < limit:
@@ -233,4 +230,4 @@ class DoubleRatchet:
         msg_key: bytes = self.update_receive_ratchet()
         self.receiving_msg_num += 1
 
-        return aes_decrypt(ciphertext, msg_key)
+        return aes_decrypt(ciphertext, msg_key, aad=self.concat(header_bytes))

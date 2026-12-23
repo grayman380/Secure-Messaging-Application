@@ -18,6 +18,7 @@ from protocol import Protocol
 RECV_BUFFER_SIZE: int = 64 * 1024
 WAIT_CHECK_INTERVAL: float = 0.5  # how often a thread waiting for a message rechecks whether it should stop
 MAX_FRAME_SIZE: int = 1024 * 1024 * 101  # peers cap sends at 100 MB, plus some headroom
+PREKEY_REQUEST_PREFIX: bytes = b'{"cmd":"PrekeyRequest"'  # how Protocol.encode starts one
 
 
 class Receiver(Thread):
@@ -31,6 +32,9 @@ class Receiver(Thread):
         self.client_connections = client_connections
         self.shared_key: bytes = b''
         self.on_disconnect: Callable[[], None] | None = on_disconnect  # called (on this thread) if the server goes away
+        # Called (on this thread) with each PrekeyRequest from the server, instead of queueing it: nothing
+        # is waiting for one, and it may arrive before this user has opened a chat with whoever sent it
+        self.on_prekey_request: Callable[[bytes], None] | None = None
 
         self.running: bool = True
         # Notified whenever a message is queued (or receiving stops), so threads waiting for a
@@ -91,6 +95,13 @@ class Receiver(Thread):
         (lost connection with the server), else true.'''
         if message == b'':  # lost connection with server
             return False
+
+        # A PrekeyRequest isn't queued: nothing waits for one (see on_prekey_request). Only the server can
+        # send one, since the server sets the sender of every message it relays from another user
+        if sender == Protocol.SERVER_UID and message.startswith(PREKEY_REQUEST_PREFIX):
+            if self.on_prekey_request is not None:
+                self.on_prekey_request(message)
+            return True
 
         # setdefault rather than check-then-assign: connections hold on to these lists, so an
         # existing list must never be replaced, or messages appended to it would be lost

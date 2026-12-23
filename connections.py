@@ -11,9 +11,11 @@ import os
 import shlex
 import socket
 from collections.abc import Callable
-from hashlib import pbkdf2_hmac
-from threading import RLock, Thread
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from threading import Lock, RLock, Thread
 
+from crypto import kdf, kem
 from crypto.aes.aes import aes_encrypt
 from crypto.ec.elliptic_curves import EllipticCurve, EllipticCurveKeys, Point
 from crypto.huffman import compress, decompress
@@ -67,6 +69,41 @@ def path_from_command(text: str) -> str:
     return os.path.expanduser(text.strip())
 
 
+@dataclass
+class OneTimePrekeys:
+    '''The private half of the prekeys Bob made for one chat, kept until Alice's X3DHInit arrives.
+    The client keeps them in a dict shared with every connection, {prekey_id: OneTimePrekeys}, where
+    prekey_id is kem.key_id(PQPK[0]): a request can arrive before Bob has opened the chat.'''
+    peer_uid: str              # who they were made for (Alice). No one else's X3DHInit may use them
+    OPK: EllipticCurveKeys     # the one-time EC key pair
+    PQPK: tuple[bytes, bytes]  # the one-time HybridKem key pair, (ek, dk)
+
+
+def make_one_time_prekeys(ec: EllipticCurve, IK: EllipticCurveKeys, peer_uid: str) -> tuple[OneTimePrekeys, bytes]:
+    '''Bob's answer to a PrekeyRequest from peer_uid: a new EC key pair and a new HybridKem key pair
+    (kem.for_curve(ec.name)), for this one chat. Returns them with IK's signature over
+    Protocol.prekey_signed_data(ec, peer_uid, the compressed OPK, the PQPK ek).'''
+    opk = ec.generate_key_pair()
+    pqpk = kem.for_curve(ec.name).keygen()
+    one_time_prekeys = OneTimePrekeys(peer_uid, opk, pqpk)
+    prekey_signed_data = Protocol.prekey_signed_data(ec, peer_uid, ec.encode_point(opk.public), pqpk[0])
+    return one_time_prekeys, ec.sign(prekey_signed_data, IK.private)
+
+
+def x3dh_shared_secret(ec: EllipticCurve, hybrid_kem: kem.HybridKem, dhs: bytes, kem_secret: bytes) -> bytes:
+    '''SK = KDF(DH1 || DH2 || DH3 || SS) (PQXDH spec, section 3.3), where SS is the HybridKem secret
+    (K_ML-KEM || K_HQC): HKDF-SHA-512 with F in front and an info string naming the curve and the KEM
+    (see crypto/kdf.py). An attacker needs every input, so SK is as strong as the strongest of the three
+    schemes. Every part has a fixed length, so the input can't be read two ways.'''
+    return kdf.pqxdh_kdf(ec.name, ec.byte_point_length, hybrid_kem.name, dhs + kem_secret)
+
+
+def associated_data(ec: EllipticCurve, IK_A: Point, IK_B: Point) -> bytes:
+    '''AD = Encode(IK_A) || Encode(IK_B) (PQXDH spec, section 3.3), Encode being the compressed point.
+    Alice's identity key always comes first, whichever side computes it.'''
+    return ec.encode_point(IK_A) + ec.encode_point(IK_B)
+
+
 def print_message(sender: str, message: str) -> None:
     """Default display for a connection: print each line to the terminal."""
     print(f'{sender}: {message}')
@@ -91,7 +128,8 @@ class Connection:
     (messages from the peer, their own messages, system notices) is passed to
     display(sender, message), and the interface sends with send(text)."""
 
-    def __init__(self, *args, display: Callable[[str, str], None] = print_message) -> None:
+    def __init__(self, *args, display: Callable[[str, str], None] = print_message,
+                 send_lock: AbstractContextManager | None = None) -> None:
         self.uid: str = args[0]
         self.sock: socket.socket = args[1]
         self.receiver: Receiver = args[2]
@@ -99,11 +137,14 @@ class Connection:
         self.server_shared_key: bytes = args[4]
         self.ec: EllipticCurve = args[5]
         self.IK: EllipticCurveKeys = args[6]
-        self.SPK: EllipticCurveKeys = args[7]
-        self.OPKs: list[EllipticCurveKeys] = args[8]
-        self.client_connections = args[9]
+        # Shared with the client and every connection: see OneTimePrekeys
+        self.one_time_prekeys: dict[bytes, OneTimePrekeys] = args[7]
+        self.client_connections = args[8]
         self.client_connections.append(self)
+        self.kem: kem.HybridKem = kem.for_curve(self.ec.name)
         self.display: Callable[[str, str], None] = display
+        # The client's: held while writing to the socket it shares with every connection (see Client.send_lock)
+        self.send_lock: AbstractContextManager = send_lock or Lock()
 
         self.send_kill_command: bool = True
         self.killed_by_server: bool = False
@@ -165,7 +206,8 @@ class Connection:
             return
 
         data_length: bytes = len(fully_encrypted_data).to_bytes(4, 'big')
-        self.sock.sendall(data_length + fully_encrypted_data)
+        with self.send_lock:
+            self.sock.sendall(data_length + fully_encrypted_data)
 
     def send_file(self, command: str) -> None:
         """Sends a file. command is what the user typed after <FILE>: the file's path.
@@ -402,73 +444,93 @@ class Connection:
         self.to_resend_size = 0
 
     def alice_x3dh(self, bob_prekey_bundle: dict) -> None:
-        """This function follows the steps that Alice takes during the X3DH algorithm.
-        bob_prekey_bundle is a validated PrekeyBundle message."""
+        """Alice's side of the key agreement. bob_prekey_bundle is a validated PrekeyBundle: the one-time
+        prekeys Bob made for this chat, IPK (his identity key), OPK, PQPK and his signature.
 
-        # Split bob's prekey bundle into the relevant data
-        ipk_bob: Point = Point.decompress(bob_prekey_bundle['IPK'], self.ec)
-        spk_bob: Point = Point.decompress(bob_prekey_bundle['SPK'], self.ec)
-        signature: bytes = bob_prekey_bundle['signature']
+        1. Decompress IPK and OPK. Check the signature with IPK over
+           Protocol.prekey_signed_data(self.ec, self.uid, OPK, PQPK): Bob made them for this user. If it
+           fails, raise SessionError (nothing is sent)
+        2. DH1 = IK_A . OPK_B, DH2 = EK_A . IK_B, DH3 = EK_A . OPK_B, each with self.ec.encode_point
+        3. kem_secret, kem_ciphertext = self.kem.encaps(PQPK): Bob's PQPK, from the bundle
+        4. shared_secret = x3dh_shared_secret(self.ec, self.kem, DH1 || DH2 || DH3, kem_secret)
+        5. self.double_ratchet = DoubleRatchet(self.ec, shared_secret, associated_data(IK_A, IK_B),
+           received_dh_key=IK_B), and encrypt
+           f'{self.uid} has requested to chat' with it
+        6. Send an X3DHInit: IPKa, EPKa, that ciphertext, prekey_id = kem.key_id(PQPK), KEM_ciphertext
+        7. As before: if not self.wins_tie_break(), self.to_resend = []. Then self.use_double_ratchet = True"""
 
-        # Verify signature
-        if not self.ec.verify(signature, bob_prekey_bundle['SPK'], ipk_bob):
+        PQPK: bytes = bob_prekey_bundle['PQPK']
+
+        # 1: Decompress points, and check Bob signed both prekeys for this user
+        bob_IPK: Point = self.ec.decode_point(bob_prekey_bundle['IPK'])
+        bob_OPK: Point = self.ec.decode_point(bob_prekey_bundle['OPK'])
+        signed_data: bytes = Protocol.prekey_signed_data(self.ec, self.uid, bob_prekey_bundle['OPK'], PQPK)
+        if not self.ec.verify(bob_prekey_bundle['signature'], signed_data, bob_IPK):
             raise SessionError("their keys aren't signed properly, so they may not really be theirs")
 
-        # Perform the Diffie-Hellman exchanges and combine them
-        dh1: bytes = self.ec.encode_point(self.IK.private * spk_bob)
-        dh2: bytes = self.ec.encode_point(self.EKa.private * ipk_bob)
-        dh3: bytes = self.ec.encode_point(self.EKa.private * spk_bob)
-        dhs: bytes = dh1 + dh2 + dh3
+        # 2: Perform intermediate diffie-helman steps
+        DH1: bytes = self.ec.encode_point(self.IK.private * bob_OPK)
+        DH2: bytes = self.ec.encode_point(self.EKa.private * bob_IPK)
+        DH3: bytes = self.ec.encode_point(self.EKa.private * bob_OPK)
 
-        # Handle the case that a one-time key was also transmitted
-        opk_exists: bool = 'OPK' in bob_prekey_bundle
+        # 3: Calculate kem secret and ciphertext from PQ KEM
+        kem_secret, kem_ciphertext = self.kem.encaps(PQPK)
 
-        if opk_exists:  # if an OPK was given
-            public_opk_bob: Point = bob_prekey_bundle['OPK']
-            dhs += self.ec.encode_point(self.EKa.private * public_opk_bob)
+        # 4: Calculate shared secret
+        shared_secret: bytes = x3dh_shared_secret(self.ec, self.kem, DH1 + DH2 + DH3, kem_secret)
 
-        # Produce the shared secret, build the double ratchet and encrypt the initial message
-        shared_secret = pbkdf2_hmac('sha3_512', dhs, b'', 10000, 32)
-        self.double_ratchet = DoubleRatchet(self.ec, shared_secret, received_dh_key=ipk_bob)
-        ciphertext: bytes = self.double_ratchet.ratchet_encrypt(f'{self.uid} has requested to chat'.encode())
+        # 5: Initiate double ratchet, bound to both identity keys
+        self.double_ratchet = DoubleRatchet(self.ec, shared_secret, associated_data(self.ec, self.IK.public, bob_IPK),
+                                            received_dh_key=bob_IPK)
+        opening_ciphertext: bytes = self.double_ratchet.ratchet_encrypt(f'{self.uid} has requested to chat'.encode())
 
-        # Build the initial message, then send the data to bob
-        data_dict: dict[str, Point | bytes] = {'IPKa': self.IK.public, 'EPKa': self.EKa.public, 'ciphertext': ciphertext}
-        if opk_exists:
-            data_dict['OPKb'] = public_opk_bob
+        # 6: Send X3DHInit. Before use_double_ratchet is set, or send_data would encrypt it with the ratchet
+        self.send_data(Protocol.encode('X3DHInit', IPKa=self.IK.public, EPKa=self.EKa.public,
+                                       ciphertext=opening_ciphertext, prekey_id=kem.key_id(PQPK),
+                                       KEM_ciphertext=kem_ciphertext))
 
-        self.send_data(Protocol.encode('X3DHInit', **data_dict))
-
-        if not self.wins_tie_break():  # the peer may yet turn out to have started a session too
+        # 7: The peer may yet turn out to have started a session too: see wins_tie_break()
+        if not self.wins_tie_break():
             self.to_resend = []
         self.use_double_ratchet = True
 
+
     def bob_x3dh(self, initial_message: dict) -> None:
-        """This function follows the steps that Bob takes during the X3DH algorithm.
-        initial_message is a validated X3DHInit message: IPKa, EPKa, ciphertext and optionally OPKb."""
+        """Bob's side of the key agreement. initial_message is a validated X3DHInit: IPKa, EPKa,
+        ciphertext, prekey_id and KEM_ciphertext.
 
-        # Split Alice's prekey message into the relevant data
-        ipk_alice: Point = initial_message['IPKa']
-        epk_alice: Point = initial_message['EPKa']
-        ciphertext: bytes = initial_message['ciphertext']
+        1. Find self.one_time_prekeys[prekey_id]. If there's none, or it was made for someone other than
+           self.peer.uid, raise SessionError. Otherwise remove it from the dict, so it's never used twice
+        2. DH1 = OPK_B . IK_A, DH2 = IK_B . EK_A, DH3 = OPK_B . EK_A
+        3. kem_secret = self.kem.decaps(PQPK dk, KEM_ciphertext)
+        4. shared_secret = x3dh_shared_secret(self.ec, self.kem, DH1 || DH2 || DH3, kem_secret)
+        5. self.double_ratchet = DoubleRatchet(self.ec, shared_secret, associated_data(IK_A, IK_B),
+           sending_dh_key_pair=self.IK), then
+           decrypt ciphertext: if any input differed, this raises InvalidTag
+        6. self.use_double_ratchet = True"""
 
-        # Perform the Diffie-Hellman exchanges and combine them
-        dh1: bytes = self.ec.encode_point(self.SPK.private * ipk_alice)
-        dh2: bytes = self.ec.encode_point(self.IK.private * epk_alice)
-        dh3: bytes = self.ec.encode_point(self.SPK.private * epk_alice)
-        dhs: bytes = dh1 + dh2 + dh3
+        # 1: Find the correct one time prekey. Raise if not found or for wrong uid.
+        prekey: OneTimePrekeys | None = self.one_time_prekeys.get(initial_message['prekey_id'])
+        if prekey is None or prekey.peer_uid != self.peer.uid:
+            raise SessionError('Prekey does not exist, or is for another user.')
+        del self.one_time_prekeys[initial_message['prekey_id']]
 
-        # Test if OPK was used and find the private component relating to the compressed public
-        if 'OPKb' in initial_message:
-            for key in self.OPKs:
-                if key.public == initial_message['OPKb']:
-                    dhs += self.ec.encode_point(key.private * epk_alice)
+        # 2: Perform intermediate diffie-helman steps
+        DH1 = self.ec.encode_point(prekey.OPK.private * initial_message['IPKa'])
+        DH2 = self.ec.encode_point(self.IK.private * initial_message['EPKa'])
+        DH3 = self.ec.encode_point(prekey.OPK.private * initial_message['EPKa'])
 
-        # Produce shared secret, build double ratchet and decrypt initial message
-        shared_secret = pbkdf2_hmac('sha3_512', dhs, b'', 10000, 32)
-        self.double_ratchet = DoubleRatchet(self.ec, shared_secret, sending_dh_key_pair=self.IK)
-        self.double_ratchet.ratchet_decrypt(ciphertext)  # the initial message: '<uid> has requested to chat'
+        # 3: Calculate kem secret from PQ KEM
+        kem_secret = self.kem.decaps(prekey.PQPK[1], initial_message['KEM_ciphertext'])
 
+        # 4: Calculate shared secret
+        shared_secret: bytes = x3dh_shared_secret(self.ec, self.kem, DH1 + DH2 + DH3, kem_secret)
+
+        # 5: Initiate double ratchet and test decrypting the intial message.
+        self.double_ratchet = DoubleRatchet(self.ec, shared_secret,
+                                            associated_data(self.ec, initial_message['IPKa'], self.IK.public),
+                                            sending_dh_key_pair=self.IK)
+        self.double_ratchet.ratchet_decrypt(initial_message['ciphertext'])  # Don't need the output. Just a test.
         self.use_double_ratchet = True
 
     #####################################################################################
